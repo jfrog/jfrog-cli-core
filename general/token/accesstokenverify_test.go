@@ -100,7 +100,7 @@ func fakeResponseError(status int, api string, body string) error {
 	case http.StatusOK:
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return &services.AuthResponseError{StatusCode: status, Api: api}
+		return &services.AuthResponseError{StatusCode: status, Api: api, Body: []byte(body)}
 	default:
 		return &errorutils.HttpResponseError{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: []byte(body)}
 	}
@@ -216,59 +216,6 @@ func TestVerify_RootCertFetchFails(t *testing.T) {
 	assert.ErrorContains(t, cmd.Run(), "GET /access/api/v1/cert/root")
 }
 
-func TestVerify_ServerRejectsJWT(t *testing.T) {
-	for status, want := range map[int]string{
-		http.StatusUnauthorized: "token revoked: status 401 from GET /artifactory/api/system/version",
-		http.StatusForbidden:    "token revoked: status 403 from GET /artifactory/api/system/version",
-	} {
-		key, fake := validSetup(t)
-		fake.version = status
-		cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
-		assert.EqualError(t, cmd.Run(), want)
-		assert.False(t, cmd.Result().Valid)
-		assert.Equal(t, TokenFormatJWT, cmd.Result().Format)
-		assert.NotEmpty(t, cmd.Result().Payload)
-		assert.Equal(t, []TokenType{TokenTypeIdentity}, cmd.Result().Types)
-	}
-}
-
-func TestVerify_ArtifactoryRejectsTokenOutsideItsAudience(t *testing.T) {
-	for _, tc := range []struct {
-		aud  interface{}
-		want string
-	}{
-		{"jfxr@*", "token rejected by Artifactory: status 401 from GET /artifactory/api/system/version. The token's audience (jfxr@*) doesn't include Artifactory"},
-		{[]interface{}{"jfxr@01h", "jfmc@*"}, "The token's audience (jfxr@01h jfmc@*) doesn't include Artifactory"},
-		{"*@*", "token revoked: status 401"},
-		{"jfrt@*", "token revoked: status 401"},
-		{"jfrt@01h jfxr@*", "token revoked: status 401"},
-		{[]interface{}{"jfxr@*", "jfrt@01h"}, "token revoked: status 401"},
-		{"*", "token revoked: status 401"},
-	} {
-		key, fake := validSetup(t)
-		fake.version = http.StatusUnauthorized
-		claims := validClaims(testNow)
-		claims["aud"] = tc.aud
-		cmd := newTestCommand(signToken(t, key, validHeader(), claims), fake)
-		assert.ErrorContains(t, cmd.Run(), tc.want, tc.aud)
-	}
-}
-
-func TestVerify_ServerUnexpectedStatus(t *testing.T) {
-	key, fake := validSetup(t)
-	fake.version = http.StatusServiceUnavailable
-	fake.errorBody = "{\n  \"errors\": [{\"message\": \"maintenance\"}]\n}"
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
-	assert.EqualError(t, cmd.Run(), `unexpected response from the JFrog server: status 503 from GET /artifactory/api/system/version: { "errors": [{"message": "maintenance"}] }`)
-}
-
-func TestVerify_ServerCallFails(t *testing.T) {
-	key, fake := validSetup(t)
-	fake.versionErr = errors.New("connection refused")
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
-	assert.ErrorContains(t, cmd.Run(), "failed to check the token with the JFrog server (GET /artifactory/api/system/version): connection refused")
-}
-
 func TestVerify_ReferenceToken_Valid(t *testing.T) {
 	_, fake := validSetup(t)
 	cmd := newTestCommand("opaqueReferenceValue", fake)
@@ -281,38 +228,6 @@ func TestVerify_ReferenceToken_Valid(t *testing.T) {
 	assert.Equal(t, []TokenType{TokenTypeIdentity}, result.Types)
 	assert.Zero(t, fake.rootCalls+fake.artifactoryVersionCalls)
 	assert.Equal(t, 1, fake.detailsCalls)
-}
-
-func TestVerify_ReferenceToken_Rejected(t *testing.T) {
-	for status, want := range map[int]string{
-		http.StatusUnauthorized: "reference token revoked: status 401 from GET /access/api/v1/tokens/me",
-		http.StatusForbidden:    "reference token rejected by the JFrog server: status 403 from GET /access/api/v1/tokens/me",
-	} {
-		_, fake := validSetup(t)
-		fake.status = status
-		cmd := newTestCommand("opaqueReferenceValue", fake)
-		assert.EqualError(t, cmd.Run(), want)
-		assert.False(t, cmd.Result().Valid)
-		assert.Equal(t, TokenFormatReference, cmd.Result().Format)
-		assert.Nil(t, cmd.Result().Payload)
-		assert.Nil(t, cmd.Result().Types)
-	}
-}
-
-func TestVerify_ReferenceToken_ServerFailures(t *testing.T) {
-	_, fake := validSetup(t)
-	fake.status = http.StatusServiceUnavailable
-	assert.ErrorContains(t, newTestCommand("opaqueReferenceValue", fake).Run(), "unexpected response from the JFrog server: status 503")
-
-	_, fake = validSetup(t)
-	fake.detailsErr = errors.New("connection refused")
-	assert.ErrorContains(t, newTestCommand("opaqueReferenceValue", fake).Run(), "failed to check the token with the JFrog server")
-
-	_, fake = validSetup(t)
-	cmd := newTestCommand("opaqueReferenceValue", fake)
-	cmd.SetServerDetails(&config.ServerDetails{})
-	assert.ErrorContains(t, cmd.Run(), "no JFrog server")
-	assert.Zero(t, fake.artifactoryVersionCalls+fake.detailsCalls)
 }
 
 func TestVerify_TypesComeFromScopesOnly(t *testing.T) {
@@ -365,9 +280,9 @@ func TestVerify_MalformedJWT_NoReferenceTokenHint(t *testing.T) {
 
 func TestVerify_ApiKeyIsCheckedLikeAReferenceToken(t *testing.T) {
 	_, fake := validSetup(t)
-	fake.status = http.StatusUnauthorized
+	fake.status, fake.version = http.StatusUnauthorized, http.StatusUnauthorized
 	cmd := newTestCommand("AKCp8"+strings.Repeat("x", 68), fake)
-	assert.ErrorContains(t, cmd.Run(), "reference token revoked")
+	assert.ErrorContains(t, cmd.Run(), "token revoked: status 401 from GET /access/api/v1/tokens/me")
 	assert.Equal(t, 1, fake.detailsCalls)
 }
 
@@ -518,21 +433,39 @@ func TestVerify_Status(t *testing.T) {
 		{"unparsable JWT", func(*testing.T, *rsa.PrivateKey) string { return "a.b.c" }, nil, VerifyStatusInvalid},
 		{"forged signature", forged, nil, VerifyStatusInvalid},
 		{"expired", expired, nil, VerifyStatusInvalid},
-		{"JWT revoked", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusUnauthorized }, VerifyStatusInvalid},
-		{"JWT rejected", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusForbidden }, VerifyStatusInvalid},
-		{"reference token revoked", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusUnauthorized }, VerifyStatusInvalid},
-		{"reference token rejected", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusForbidden }, VerifyStatusInvalid},
+		{"JWT revoked", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.version, f.status = http.StatusUnauthorized, http.StatusUnauthorized
+		}, VerifyStatusInvalid},
+		{"JWT rejected", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.version, f.status = http.StatusForbidden, http.StatusForbidden
+		}, VerifyStatusInvalid},
+		{"JWT accepted by one check", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusUnauthorized }, VerifyStatusValid},
+		{"reference token revoked", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.version, f.status = http.StatusUnauthorized, http.StatusUnauthorized
+		}, VerifyStatusInvalid},
+		{"reference token rejected", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.version, f.status = http.StatusForbidden, http.StatusForbidden
+		}, VerifyStatusInvalid},
+		{"reference token accepted by one check", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusForbidden }, VerifyStatusValid},
+		{"one check down, the other rejects", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.versionErr, f.status = errors.New("timeout"), http.StatusForbidden
+		}, VerifyStatusInvalid},
 		{"no server configured", valid, func(c *AccessTokenVerifyCommand, _ *fakeAccessClient) { c.SetServerDetails(&config.ServerDetails{}) }, VerifyStatusUnverified},
 		{"client can't be built", valid, func(c *AccessTokenVerifyCommand, _ *fakeAccessClient) {
 			c.newAccessClient = func(*config.ServerDetails) (accessClient, error) { return nil, errors.New("no certs dir") }
 		}, VerifyStatusUnverified},
 		{"root certificate unreachable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.rootErr = errors.New("connection refused") }, VerifyStatusUnverified},
 		{"root certificate unusable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.cert = "not a certificate" }, VerifyStatusUnverified},
-		{"JWT check unreachable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.versionErr = errors.New("timeout") }, VerifyStatusUnverified},
-		{"JWT check server error", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusServiceUnavailable }, VerifyStatusUnverified},
-		{"JWT check not found", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusNotFound }, VerifyStatusUnverified},
-		{"reference check unreachable", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.detailsErr = errors.New("timeout") }, VerifyStatusUnverified},
-		{"reference check server error", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusBadGateway }, VerifyStatusUnverified},
+		{"both checks unreachable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.versionErr, f.detailsErr = errors.New("timeout"), errors.New("timeout")
+		}, VerifyStatusUnverified},
+		{"both checks answer unexpectedly", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.version, f.status = http.StatusServiceUnavailable, http.StatusNotFound
+		}, VerifyStatusUnverified},
+		{"one check down, the other unexpected", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) {
+			f.detailsErr, f.version = errors.New("timeout"), http.StatusBadGateway
+		}, VerifyStatusUnverified},
+		{"JWT accepted while the other check is down", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.detailsErr = errors.New("timeout") }, VerifyStatusValid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, fake := validSetup(t)
@@ -544,6 +477,62 @@ func TestVerify_Status(t *testing.T) {
 			assert.Equal(t, tc.want, cmd.Result().Status)
 			assert.Equal(t, tc.want == VerifyStatusValid, err == nil)
 			assert.Equal(t, tc.want == VerifyStatusValid, cmd.Result().Valid)
+		})
+	}
+}
+
+func TestVerify_ServerChecks(t *testing.T) {
+	const body = `{"errors":[{"message":"Token failed verification"}]}`
+	const version, details = "GET /artifactory/api/system/version", "GET /access/api/v1/tokens/me"
+	unreachable := errors.New("connection refused")
+	for _, tc := range []struct {
+		name          string
+		reference     bool
+		versionStatus int
+		versionErr    error
+		detailsStatus int
+		detailsErr    error
+		wantErr       string
+		wantStatus    VerifyStatus
+		wantCalls     [2]int
+	}{
+		{name: "JWT accepted by system/version", versionStatus: 200, detailsStatus: 401, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 0}},
+		{name: "JWT accepted only by tokens/me", versionStatus: 401, detailsStatus: 200, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
+		{name: "JWT revoked", versionStatus: 401, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token revoked: status 401 from " + version + ": " + body + "; status 401 from " + details + ": " + body},
+		{name: "JWT rejected", versionStatus: 401, detailsStatus: 403, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token rejected by the JFrog server: status 401 from " + version + ": " + body + "; status 403 from " + details + ": " + body},
+		{name: "JWT unverified", versionErr: unreachable, detailsStatus: 503, wantStatus: VerifyStatusUnverified, wantCalls: [2]int{1, 1},
+			wantErr: "failed to check the token with the JFrog server: " + version + " failed: connection refused; unexpected status 503 from " + details + ": " + body},
+		{name: "JWT rejected while one check is down", versionErr: unreachable, detailsStatus: 403, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token rejected by the JFrog server: " + version + " failed: connection refused; status 403 from " + details + ": " + body},
+		{name: "reference accepted by tokens/me", reference: true, versionStatus: 401, detailsStatus: 200, wantStatus: VerifyStatusValid, wantCalls: [2]int{0, 1}},
+		{name: "reference accepted only by system/version", reference: true, versionStatus: 200, detailsStatus: 403, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
+		{name: "reference revoked", reference: true, versionStatus: 401, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token revoked: status 401 from " + details + ": " + body + "; status 401 from " + version + ": " + body},
+		{name: "reference unverified", reference: true, versionStatus: 502, detailsErr: unreachable, wantStatus: VerifyStatusUnverified, wantCalls: [2]int{1, 1},
+			wantErr: "failed to check the token with the JFrog server: " + details + " failed: connection refused; unexpected status 502 from " + version + ": " + body},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, fake := validSetup(t)
+			fake.version, fake.versionErr, fake.status, fake.detailsErr, fake.errorBody = tc.versionStatus, tc.versionErr, tc.detailsStatus, tc.detailsErr, body
+			token := signToken(t, key, validHeader(), validClaims(testNow))
+			if tc.reference {
+				token = "opaqueReferenceValue"
+			}
+			cmd := newTestCommand(token, fake)
+			err := cmd.Run()
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tc.wantErr)
+			}
+			assert.Equal(t, tc.wantStatus, cmd.Result().Status)
+			assert.Equal(t, tc.wantCalls, [2]int{fake.artifactoryVersionCalls, fake.detailsCalls})
+			if tc.reference && tc.detailsStatus != 200 {
+				assert.Nil(t, cmd.Result().Payload)
+				assert.Nil(t, cmd.Result().Types)
+			}
 		})
 	}
 }

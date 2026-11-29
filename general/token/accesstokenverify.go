@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +20,6 @@ import (
 const (
 	rootCertificateCall    = "GET /access/api/v1/cert/root"
 	tokenDetailsCall       = "GET /access/api/v1/tokens/me"
-	artifactoryServiceType = "jfrt"
 	artifactoryVersionCall = "GET /artifactory/api/system/version"
 )
 
@@ -174,26 +174,16 @@ func (c *AccessTokenVerifyCommand) verifyJWT() error {
 	if err = accesstoken.ValidateExpiration(parsed.Payload, c.now()); err != nil {
 		return err
 	}
-	_, err = client.GetArtifactoryVersion()
-	rejected, isRejected := asAuthResponseError(err)
-	if audiences := parsed.Payload.AudAsStringSlice(); isRejected && !audienceIncludesArtifactory(audiences) {
-		return errorutils.CheckErrorf("token rejected by Artifactory: status %d from %s. The token's audience (%s) doesn't include Artifactory, which is the likely reason; the token may still be valid for that audience", rejected.StatusCode, artifactoryVersionCall, strings.Join(audiences, " "))
-	}
-	if isRejected {
-		return errorutils.CheckErrorf("token revoked: status %d from %s", rejected.StatusCode, artifactoryVersionCall)
-	}
-	return serverError(err, artifactoryVersionCall)
-}
-
-func audienceIncludesArtifactory(audiences []string) bool {
-	for _, entry := range audiences {
-		for _, audience := range strings.Fields(entry) {
-			if service, _, _ := strings.Cut(audience, "@"); service == "*" || service == artifactoryServiceType {
-				return true
-			}
-		}
-	}
-	return false
+	return checkWithServer(
+		serverCheck{call: artifactoryVersionCall, run: func() error {
+			_, err := client.GetArtifactoryVersion()
+			return err
+		}},
+		serverCheck{call: tokenDetailsCall, run: func() error {
+			_, err := client.GetOwnTokenDetails()
+			return err
+		}},
+	)
 }
 
 func (c *AccessTokenVerifyCommand) verifyReferenceToken() error {
@@ -202,18 +192,27 @@ func (c *AccessTokenVerifyCommand) verifyReferenceToken() error {
 	if err != nil {
 		return err
 	}
+	return checkWithServer(
+		serverCheck{call: tokenDetailsCall, run: func() error {
+			return c.readTokenDetails(client)
+		}},
+		serverCheck{call: artifactoryVersionCall, run: func() error {
+			_, err := client.GetArtifactoryVersion()
+			return err
+		}},
+	)
+}
+
+func (c *AccessTokenVerifyCommand) readTokenDetails(client accessClient) error {
 	details, err := client.GetOwnTokenDetails()
-	if rejected, isRejected := asAuthResponseError(err); isRejected && rejected.StatusCode == http.StatusUnauthorized {
-		return errorutils.CheckErrorf("reference token revoked: status %d from %s", rejected.StatusCode, tokenDetailsCall)
-	} else if isRejected {
-		return errorutils.CheckErrorf("reference token rejected by the JFrog server: status %d from %s", rejected.StatusCode, tokenDetailsCall)
-	}
-	if err = serverError(err, tokenDetailsCall); err != nil {
+	if err != nil {
 		return err
 	}
-	if c.result.Payload, err = detailsAsPayload(details); err != nil {
-		return unverified(err)
+	payload, err := detailsAsPayload(details)
+	if err != nil {
+		return err
 	}
+	c.result.Payload = payload
 	c.result.Types = IdentifyTokenTypes(details.Scope)
 	return nil
 }
@@ -243,20 +242,55 @@ func asAuthResponseError(err error) (*services.AuthResponseError, bool) {
 	return rejected, errors.As(err, &rejected)
 }
 
-func serverError(err error, call string) error {
+type serverCheck struct {
+	call string
+	run  func() error
+}
+
+// The token is valid once any check accepts it. If none does, it's invalid when a check rejected it with 401/403,
+// and unverified when no check could tell.
+func checkWithServer(checks ...serverCheck) error {
+	var failures []string
+	var rejectedStatuses []int
+	for _, check := range checks {
+		err := check.run()
+		if err == nil {
+			return nil
+		}
+		failures = append(failures, checkFailure(err, check.call))
+		if rejected, isRejected := asAuthResponseError(err); isRejected {
+			rejectedStatuses = append(rejectedStatuses, rejected.StatusCode)
+		}
+	}
+	details := strings.Join(failures, "; ")
+	switch {
+	case len(rejectedStatuses) == 0:
+		return unverified(errorutils.CheckErrorf("failed to check the token with the JFrog server: %s", details))
+	case slices.Contains(rejectedStatuses, http.StatusForbidden):
+		return errorutils.CheckErrorf("token rejected by the JFrog server: %s", details)
+	default:
+		return errorutils.CheckErrorf("token revoked: %s", details)
+	}
+}
+
+func checkFailure(err error, call string) string {
+	var rejected *services.AuthResponseError
 	var responseErr *errorutils.HttpResponseError
 	switch {
-	case err == nil:
-		return nil
+	case errors.As(err, &rejected):
+		return withResponseBody(fmt.Sprintf("status %d from %s", rejected.StatusCode, call), rejected.Body)
 	case errors.As(err, &responseErr):
-		message := fmt.Sprintf("unexpected response from the JFrog server: status %d from %s", responseErr.StatusCode, call)
-		if body := strings.Join(strings.Fields(string(responseErr.Body)), " "); body != "" {
-			message += ": " + body
-		}
-		return unverified(errorutils.CheckError(errors.New(message)))
+		return withResponseBody(fmt.Sprintf("unexpected status %d from %s", responseErr.StatusCode, call), responseErr.Body)
 	default:
-		return unverified(errorutils.CheckErrorf("failed to check the token with the JFrog server (%s): %s", call, err.Error()))
+		return fmt.Sprintf("%s failed: %s", call, err.Error())
 	}
+}
+
+func withResponseBody(message string, body []byte) string {
+	if flat := strings.Join(strings.Fields(string(body)), " "); flat != "" {
+		return message + ": " + flat
+	}
+	return message
 }
 
 func detailsAsPayload(details *services.TokenDetails) (map[string]interface{}, error) {

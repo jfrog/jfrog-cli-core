@@ -494,3 +494,56 @@ func TestVerify_ServerDetailsHasNoRefreshTokens(t *testing.T) {
 	assert.Equal(t, "r", profile.RefreshToken)
 	assert.Equal(t, "ar", profile.ArtifactoryRefreshToken)
 }
+
+func TestVerify_Status(t *testing.T) {
+	expired := func(t *testing.T, key *rsa.PrivateKey) string {
+		return signToken(t, key, validHeader(), validClaims(testNow.Add(-2*time.Hour)))
+	}
+	valid := func(t *testing.T, key *rsa.PrivateKey) string {
+		return signToken(t, key, validHeader(), validClaims(testNow))
+	}
+	forged := func(t *testing.T, _ *rsa.PrivateKey) string {
+		_, otherKey := generateTestCert(t)
+		return signToken(t, otherKey, validHeader(), validClaims(testNow))
+	}
+	reference := func(*testing.T, *rsa.PrivateKey) string { return "opaqueReferenceValue" }
+	for _, tc := range []struct {
+		name  string
+		token func(*testing.T, *rsa.PrivateKey) string
+		setup func(*AccessTokenVerifyCommand, *fakeAccessClient)
+		want  VerifyStatus
+	}{
+		{"valid JWT", valid, nil, VerifyStatusValid},
+		{"valid reference token", reference, nil, VerifyStatusValid},
+		{"unparsable JWT", func(*testing.T, *rsa.PrivateKey) string { return "a.b.c" }, nil, VerifyStatusInvalid},
+		{"forged signature", forged, nil, VerifyStatusInvalid},
+		{"expired", expired, nil, VerifyStatusInvalid},
+		{"JWT revoked", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusUnauthorized }, VerifyStatusInvalid},
+		{"JWT rejected", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusForbidden }, VerifyStatusInvalid},
+		{"reference token revoked", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusUnauthorized }, VerifyStatusInvalid},
+		{"reference token rejected", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusForbidden }, VerifyStatusInvalid},
+		{"no server configured", valid, func(c *AccessTokenVerifyCommand, _ *fakeAccessClient) { c.SetServerDetails(&config.ServerDetails{}) }, VerifyStatusUnverified},
+		{"client can't be built", valid, func(c *AccessTokenVerifyCommand, _ *fakeAccessClient) {
+			c.newAccessClient = func(*config.ServerDetails) (accessClient, error) { return nil, errors.New("no certs dir") }
+		}, VerifyStatusUnverified},
+		{"root certificate unreachable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.rootErr = errors.New("connection refused") }, VerifyStatusUnverified},
+		{"root certificate unusable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.cert = "not a certificate" }, VerifyStatusUnverified},
+		{"JWT check unreachable", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.versionErr = errors.New("timeout") }, VerifyStatusUnverified},
+		{"JWT check server error", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusServiceUnavailable }, VerifyStatusUnverified},
+		{"JWT check not found", valid, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.version = http.StatusNotFound }, VerifyStatusUnverified},
+		{"reference check unreachable", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.detailsErr = errors.New("timeout") }, VerifyStatusUnverified},
+		{"reference check server error", reference, func(_ *AccessTokenVerifyCommand, f *fakeAccessClient) { f.status = http.StatusBadGateway }, VerifyStatusUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, fake := validSetup(t)
+			cmd := newTestCommand(tc.token(t, key), fake)
+			if tc.setup != nil {
+				tc.setup(cmd, fake)
+			}
+			err := cmd.Run()
+			assert.Equal(t, tc.want, cmd.Result().Status)
+			assert.Equal(t, tc.want == VerifyStatusValid, err == nil)
+			assert.Equal(t, tc.want == VerifyStatusValid, cmd.Result().Valid)
+		})
+	}
+}

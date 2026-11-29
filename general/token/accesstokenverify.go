@@ -30,8 +30,17 @@ const (
 	TokenFormatReference TokenFormat = "Reference"
 )
 
+type VerifyStatus string
+
+const (
+	VerifyStatusValid      VerifyStatus = "valid"
+	VerifyStatusInvalid    VerifyStatus = "invalid"
+	VerifyStatusUnverified VerifyStatus = "unverified"
+)
+
 type AccessTokenVerifyResult struct {
 	Valid   bool                   `json:"valid"`
+	Status  VerifyStatus           `json:"status"`
 	Error   string                 `json:"error,omitempty"`
 	Format  TokenFormat            `json:"format,omitempty"`
 	Header  *accesstoken.Header    `json:"header,omitempty"`
@@ -102,10 +111,35 @@ func (c *AccessTokenVerifyCommand) Run() error {
 	c.result = &AccessTokenVerifyResult{}
 	if err := c.verify(); err != nil {
 		c.result.Error = err.Error()
+		c.result.Status = VerifyStatusInvalid
+		var unverified *unverifiedError
+		if errors.As(err, &unverified) {
+			c.result.Status = VerifyStatusUnverified
+		}
 		return err
 	}
 	c.result.Valid = true
+	c.result.Status = VerifyStatusValid
 	return nil
+}
+
+type unverifiedError struct {
+	err error
+}
+
+func (e *unverifiedError) Error() string {
+	return e.err.Error()
+}
+
+func (e *unverifiedError) Unwrap() error {
+	return e.err
+}
+
+func unverified(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &unverifiedError{err: err}
 }
 
 func (c *AccessTokenVerifyCommand) verify() error {
@@ -178,7 +212,7 @@ func (c *AccessTokenVerifyCommand) verifyReferenceToken() error {
 		return err
 	}
 	if c.result.Payload, err = detailsAsPayload(details); err != nil {
-		return err
+		return unverified(err)
 	}
 	c.result.Types = IdentifyTokenTypes(details.Scope)
 	return nil
@@ -186,19 +220,20 @@ func (c *AccessTokenVerifyCommand) verifyReferenceToken() error {
 
 func (c *AccessTokenVerifyCommand) createAccessClient() (accessClient, error) {
 	if c.serverDetails == nil || c.serverDetails.Url == "" {
-		return nil, errorutils.CheckErrorf("no JFrog server with a platform URL is configured; run 'jf config add'")
+		return nil, unverified(errorutils.CheckErrorf("no JFrog server with a platform URL is configured; run 'jf config add'"))
 	}
-	return c.newAccessClient(tokenUnderInvestigationDetails(c.serverDetails, c.token))
+	client, err := c.newAccessClient(tokenUnderInvestigationDetails(c.serverDetails, c.token))
+	return client, unverified(err)
 }
 
 func verifySignature(client accessClient, token string) error {
 	rootCert, err := client.GetRootCertificate()
 	if err != nil {
-		return errorutils.CheckErrorf("failed to fetch root certificate (%s): %s", rootCertificateCall, err.Error())
+		return unverified(errorutils.CheckErrorf("failed to fetch root certificate (%s): %s", rootCertificateCall, err.Error()))
 	}
 	key, err := accesstoken.ParseRootCertificate(rootCert)
 	if err != nil {
-		return err
+		return unverified(err)
 	}
 	return accesstoken.ValidateSignature(token, key)
 }
@@ -218,9 +253,9 @@ func serverError(err error, call string) error {
 		if body := strings.Join(strings.Fields(string(responseErr.Body)), " "); body != "" {
 			message += ": " + body
 		}
-		return errorutils.CheckError(errors.New(message))
+		return unverified(errorutils.CheckError(errors.New(message)))
 	default:
-		return errorutils.CheckErrorf("failed to check the token with the JFrog server (%s): %s", call, err.Error())
+		return unverified(errorutils.CheckErrorf("failed to check the token with the JFrog server (%s): %s", call, err.Error()))
 	}
 }
 

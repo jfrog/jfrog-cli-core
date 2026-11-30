@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -247,29 +246,29 @@ type serverCheck struct {
 	run  func() error
 }
 
-// The token is valid once any check accepts it. If none does, it's invalid when a check rejected it with 401/403,
-// and unverified when no check could tell.
+// The token is valid once any check accepts it. If none does, the last failure is reported, preferring the last
+// 401/403: with one the token is invalid, and without one it's unverified.
 func checkWithServer(checks ...serverCheck) error {
-	var failures []string
-	var rejectedStatuses []int
+	var failure string
+	var rejected *services.AuthResponseError
 	for _, check := range checks {
 		err := check.run()
 		if err == nil {
 			return nil
 		}
-		failures = append(failures, checkFailure(err, check.call))
-		if rejected, isRejected := asAuthResponseError(err); isRejected {
-			rejectedStatuses = append(rejectedStatuses, rejected.StatusCode)
+		if authErr, isAuthErr := asAuthResponseError(err); isAuthErr {
+			rejected, failure = authErr, checkFailure(err, check.call)
+		} else if rejected == nil {
+			failure = checkFailure(err, check.call)
 		}
 	}
-	details := strings.Join(failures, "; ")
 	switch {
-	case len(rejectedStatuses) == 0:
-		return unverified(errorutils.CheckErrorf("failed to check the token with the JFrog server: %s", details))
-	case slices.Contains(rejectedStatuses, http.StatusForbidden):
-		return errorutils.CheckErrorf("token rejected by the JFrog server: %s", details)
+	case rejected == nil:
+		return unverified(errorutils.CheckErrorf("failed to check the token with the JFrog server: %s", failure))
+	case rejected.StatusCode == http.StatusForbidden:
+		return errorutils.CheckErrorf("token rejected by the JFrog server: %s", failure)
 	default:
-		return errorutils.CheckErrorf("token revoked: %s", details)
+		return errorutils.CheckErrorf("token revoked: %s", failure)
 	}
 }
 
@@ -278,19 +277,53 @@ func checkFailure(err error, call string) string {
 	var responseErr *errorutils.HttpResponseError
 	switch {
 	case errors.As(err, &rejected):
-		return withResponseBody(fmt.Sprintf("status %d from %s", rejected.StatusCode, call), rejected.Body)
+		return withServerMessage(fmt.Sprintf("status %d from %s", rejected.StatusCode, call), rejected.Body)
 	case errors.As(err, &responseErr):
-		return withResponseBody(fmt.Sprintf("unexpected status %d from %s", responseErr.StatusCode, call), responseErr.Body)
+		return withServerMessage(fmt.Sprintf("unexpected status %d from %s", responseErr.StatusCode, call), responseErr.Body)
 	default:
 		return fmt.Sprintf("%s failed: %s", call, err.Error())
 	}
 }
 
-func withResponseBody(message string, body []byte) string {
-	if flat := strings.Join(strings.Fields(string(body)), " "); flat != "" {
-		return message + ": " + flat
+func withServerMessage(message string, body []byte) string {
+	if reason := serverMessage(body); reason != "" {
+		return message + ": " + reason
 	}
 	return message
+}
+
+type serverErrorResponse struct {
+	Message string `json:"message"`
+	Errors  []struct {
+		Message string `json:"message"`
+	} `json:"errors"`
+}
+
+// JFrog services answer with {"errors":[{"message":"..."}]} or {"message":"..."}. Only the messages are shown, and a
+// body that isn't JSON (e.g. from a proxy) is shown as text.
+func serverMessage(body []byte) string {
+	var response serverErrorResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		if json.Valid(body) {
+			return ""
+		}
+		return singleLine(string(body))
+	}
+	messages := []string{response.Message}
+	for _, item := range response.Errors {
+		messages = append(messages, item.Message)
+	}
+	var shown []string
+	for _, message := range messages {
+		if message = singleLine(message); message != "" {
+			shown = append(shown, message)
+		}
+	}
+	return strings.Join(shown, "; ")
+}
+
+func singleLine(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 func detailsAsPayload(details *services.TokenDetails) (map[string]interface{}, error) {

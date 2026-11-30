@@ -282,7 +282,7 @@ func TestVerify_ApiKeyIsCheckedLikeAReferenceToken(t *testing.T) {
 	_, fake := validSetup(t)
 	fake.status, fake.version = http.StatusUnauthorized, http.StatusUnauthorized
 	cmd := newTestCommand("AKCp8"+strings.Repeat("x", 68), fake)
-	assert.ErrorContains(t, cmd.Run(), "token revoked: status 401 from GET /access/api/v1/tokens/me")
+	assert.ErrorContains(t, cmd.Run(), "token revoked: status 401 from GET /artifactory/api/system/version")
 	assert.Equal(t, 1, fake.detailsCalls)
 }
 
@@ -482,7 +482,7 @@ func TestVerify_Status(t *testing.T) {
 }
 
 func TestVerify_ServerChecks(t *testing.T) {
-	const body = `{"errors":[{"message":"Token failed verification"}]}`
+	const body, message = `{"errors":[{"message":"Token failed verification"}]}`, "Token failed verification"
 	const version, details = "GET /artifactory/api/system/version", "GET /access/api/v1/tokens/me"
 	unreachable := errors.New("connection refused")
 	for _, tc := range []struct {
@@ -499,19 +499,23 @@ func TestVerify_ServerChecks(t *testing.T) {
 		{name: "JWT accepted by system/version", versionStatus: 200, detailsStatus: 401, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 0}},
 		{name: "JWT accepted only by tokens/me", versionStatus: 401, detailsStatus: 200, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
 		{name: "JWT revoked", versionStatus: 401, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
-			wantErr: "token revoked: status 401 from " + version + ": " + body + "; status 401 from " + details + ": " + body},
+			wantErr: "token revoked: status 401 from " + details + ": " + message},
 		{name: "JWT rejected", versionStatus: 401, detailsStatus: 403, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
-			wantErr: "token rejected by the JFrog server: status 401 from " + version + ": " + body + "; status 403 from " + details + ": " + body},
+			wantErr: "token rejected by the JFrog server: status 403 from " + details + ": " + message},
+		{name: "JWT revoked after a rejection", versionStatus: 403, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token revoked: status 401 from " + details + ": " + message},
 		{name: "JWT unverified", versionErr: unreachable, detailsStatus: 503, wantStatus: VerifyStatusUnverified, wantCalls: [2]int{1, 1},
-			wantErr: "failed to check the token with the JFrog server: " + version + " failed: connection refused; unexpected status 503 from " + details + ": " + body},
+			wantErr: "failed to check the token with the JFrog server: unexpected status 503 from " + details + ": " + message},
 		{name: "JWT rejected while one check is down", versionErr: unreachable, detailsStatus: 403, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
-			wantErr: "token rejected by the JFrog server: " + version + " failed: connection refused; status 403 from " + details + ": " + body},
+			wantErr: "token rejected by the JFrog server: status 403 from " + details + ": " + message},
 		{name: "reference accepted by tokens/me", reference: true, versionStatus: 401, detailsStatus: 200, wantStatus: VerifyStatusValid, wantCalls: [2]int{0, 1}},
 		{name: "reference accepted only by system/version", reference: true, versionStatus: 200, detailsStatus: 403, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
 		{name: "reference revoked", reference: true, versionStatus: 401, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
-			wantErr: "token revoked: status 401 from " + details + ": " + body + "; status 401 from " + version + ": " + body},
+			wantErr: "token revoked: status 401 from " + version + ": " + message},
+		{name: "reference revoked while one check is down", reference: true, versionErr: unreachable, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
+			wantErr: "token revoked: status 401 from " + details + ": " + message},
 		{name: "reference unverified", reference: true, versionStatus: 502, detailsErr: unreachable, wantStatus: VerifyStatusUnverified, wantCalls: [2]int{1, 1},
-			wantErr: "failed to check the token with the JFrog server: " + details + " failed: connection refused; unexpected status 502 from " + version + ": " + body},
+			wantErr: "failed to check the token with the JFrog server: unexpected status 502 from " + version + ": " + message},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, fake := validSetup(t)
@@ -533,6 +537,23 @@ func TestVerify_ServerChecks(t *testing.T) {
 				assert.Nil(t, cmd.Result().Payload)
 				assert.Nil(t, cmd.Result().Types)
 			}
+		})
+	}
+}
+
+func TestServerMessage(t *testing.T) {
+	for name, tc := range map[string]struct{ body, want string }{
+		"Access errors":          {`{"errors":[{"code":"UNAUTHORIZED","message":"Invalid token, parse"}]}`, "Invalid token, parse"},
+		"Artifactory errors":     {"{ \"errors\" : [ { \"status\" : 401,\n \"message\" : \"Token failed verification: parse\" } ] }", "Token failed verification: parse"},
+		"several errors":         {`{"errors":[{"message":"first"},{"message":" "},{"message":"second"}]}`, "first; second"},
+		"top-level message":      {`{"message":"Bad credentials"}`, "Bad credentials"},
+		"JSON without a message": {`{"errors":[{"code":"UNAUTHORIZED"}]}`, ""},
+		"other JSON":             {`["Bad credentials"]`, ""},
+		"plain text":             {"Bad\n  Gateway", "Bad Gateway"},
+		"empty body":             {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, serverMessage([]byte(tc.body)))
 		})
 	}
 }

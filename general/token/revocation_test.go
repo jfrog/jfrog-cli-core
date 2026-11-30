@@ -30,11 +30,11 @@ func usableDetails(refreshable bool) *services.TokenDetails {
 	return &services.TokenDetails{TokenId: "id-1", Subject: testUserSub, Scope: "applied-permissions/user", IssuedAt: int64Ptr(1_700_000_000), Refreshable: boolPtr(refreshable)}
 }
 
-func jwtWithLifetime(t *testing.T, lifetime int64, ext interface{}) (string, *fakeAccessClient) {
+func jwtWithLifespan(t *testing.T, lifespan int64, ext interface{}) (string, *fakeAccessClient) {
 	key, fake := validSetup(t)
 	claims := validClaims(testNow)
 	exp := testNow.Add(time.Hour).Unix()
-	claims["exp"], claims["iat"] = exp, exp-lifetime
+	claims["exp"], claims["iat"] = exp, exp-lifespan
 	if ext == nil {
 		delete(claims, "ext")
 	} else {
@@ -113,7 +113,7 @@ func TestRevocability_ThresholdUnavailableIsUnknown(t *testing.T) {
 		{&services.SharedConfig{}, nil},
 		{nil, nil},
 	} {
-		token, fake := jwtWithLifetime(t, 3600, `{"revocable":true}`)
+		token, fake := jwtWithLifespan(t, 3600, `{"revocable":true}`)
 		fake.sharedConfig, fake.sharedConfigErr = tc.config, tc.err
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
 		assert.Zero(t, fake.detailsCalls)
@@ -121,7 +121,7 @@ func TestRevocability_ThresholdUnavailableIsUnknown(t *testing.T) {
 }
 
 func TestRevocability_MarkedJwtIsRevocableWithoutTokenDetails(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, `{"revocable":"TRUE"}`)
+	token, fake := jwtWithLifespan(t, 3600, `{"revocable":"TRUE"}`)
 	assert.Equal(t, Revocable, revocabilityOf(t, token, fake))
 	assert.Equal(t, 1, fake.sharedConfigCalls)
 	assert.Zero(t, fake.detailsCalls)
@@ -129,7 +129,7 @@ func TestRevocability_MarkedJwtIsRevocableWithoutTokenDetails(t *testing.T) {
 
 func TestRevocability_Threshold(t *testing.T) {
 	for _, tc := range []struct {
-		threshold, lifetime int64
+		threshold, lifespan int64
 		want                Revocability
 	}{
 		{21600, 21600, Revocable},
@@ -140,10 +140,10 @@ func TestRevocability_Threshold(t *testing.T) {
 		{-1, 86400 * 365, NonRevocable},
 		{-5, 60, NonRevocable},
 	} {
-		token, fake := jwtWithLifetime(t, tc.lifetime, nil)
+		token, fake := jwtWithLifespan(t, tc.lifespan, nil)
 		fake.sharedConfig = sharedConfigWithThreshold(tc.threshold)
 		fake.status = http.StatusNotFound
-		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), "threshold %d, lifetime %d", tc.threshold, tc.lifetime)
+		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), "threshold %d, lifespan %d", tc.threshold, tc.lifespan)
 		if tc.want == Revocable {
 			assert.Zero(t, fake.detailsCalls)
 		} else {
@@ -153,14 +153,14 @@ func TestRevocability_Threshold(t *testing.T) {
 }
 
 func TestRevocability_RefreshableJwtIsRevocable(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.details = usableDetails(true)
 	assert.Equal(t, Revocable, revocabilityOf(t, token, fake))
 	assert.Equal(t, 1, fake.detailsCalls)
 }
 
 func TestRevocability_NonRefreshableStoredJwtIsNonRevocable(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 14400, nil)
+	token, fake := jwtWithLifespan(t, 14400, nil)
 	fake.details = usableDetails(false)
 	assert.Equal(t, NonRevocable, revocabilityOf(t, token, fake))
 }
@@ -178,36 +178,36 @@ func TestRevocability_UncheckedRefreshabilityIsUnknown(t *testing.T) {
 		"no refreshable": func(f *fakeAccessClient) { f.details = usableDetails(true); f.details.Refreshable = nil },
 		"nil details":    func(f *fakeAccessClient) { f.details = nil },
 	} {
-		token, fake := jwtWithLifetime(t, 3600, nil)
+		token, fake := jwtWithLifespan(t, 3600, nil)
 		setup(fake)
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake), name)
 	}
 }
 
 func TestRevocability_DetailsWithADecodeErrorAreUnknown(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.details, fake.detailsErr = usableDetails(false), errors.New("json: cannot unmarshal string into Go struct field")
 	assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
 }
 
 func TestRevocability_UncheckableMarkIsUnknown(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, `{"revocable":" true"}`)
+	token, fake := jwtWithLifespan(t, 3600, `{"revocable":" true"}`)
 	fake.status = http.StatusNotFound
 	assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
 }
 
-func TestRevocability_UncheckableMarkDoesNotHideARevocableLifetime(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 21600, `{"revocable":" true"}`)
+func TestRevocability_UncheckableMarkDoesNotHideARevocableLifespan(t *testing.T) {
+	token, fake := jwtWithLifespan(t, 21600, `{"revocable":" true"}`)
 	assert.Equal(t, Revocable, revocabilityOf(t, token, fake))
 }
 
 func TestRevocability_InvalidExtIsIgnored(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, `{"revocable":true} x`)
+	token, fake := jwtWithLifespan(t, 3600, `{"revocable":true} x`)
 	fake.status = http.StatusNotFound
 	assert.Equal(t, NonRevocable, revocabilityOf(t, token, fake))
 }
 
-func TestRevocability_UnknownJwtLifetime(t *testing.T) {
+func TestRevocability_UnknownJwtLifespan(t *testing.T) {
 	for _, iat := range []int64{-1, -9_000_000_000} {
 		key, fake := validSetup(t)
 		claims := validClaims(testNow)
@@ -222,13 +222,13 @@ func TestRevocability_UnknownJwtLifetime(t *testing.T) {
 }
 
 func TestRevocability_ReusesTheServerChecksTokenDetails(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.version = http.StatusForbidden
 	fake.details = usableDetails(false)
 	assert.Equal(t, NonRevocable, revocabilityOf(t, token, fake))
 	assert.Equal(t, 1, fake.detailsCalls)
 
-	token, fake = jwtWithLifetime(t, 3600, nil)
+	token, fake = jwtWithLifespan(t, 3600, nil)
 	fake.version = http.StatusForbidden
 	fake.details = &services.TokenDetails{}
 	assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
@@ -236,9 +236,9 @@ func TestRevocability_ReusesTheServerChecksTokenDetails(t *testing.T) {
 }
 
 func TestRevocability_ReferenceToken(t *testing.T) {
-	expiring := func(refreshable bool, lifetime int64) *services.TokenDetails {
+	expiring := func(refreshable bool, lifespan int64) *services.TokenDetails {
 		details := usableDetails(refreshable)
-		details.Expiry = int64Ptr(*details.IssuedAt + lifetime)
+		details.Expiry = int64Ptr(*details.IssuedAt + lifespan)
 		return details
 	}
 	for name, tc := range map[string]struct {
@@ -249,8 +249,8 @@ func TestRevocability_ReferenceToken(t *testing.T) {
 		"never expires":                   {usableDetails(false), 21600, Revocable},
 		"expiry 0":                        {func() *services.TokenDetails { d := usableDetails(false); d.Expiry = int64Ptr(0); return d }(), 21600, Revocable},
 		"refreshable":                     {expiring(true, 60), 21600, Revocable},
-		"lifetime at the threshold":       {expiring(false, 21600), 21600, Revocable},
-		"short lifetime":                  {expiring(false, 3600), 21600, RevocabilityUnknown},
+		"lifespan at the threshold":       {expiring(false, 21600), 21600, Revocable},
+		"short lifespan":                  {expiring(false, 3600), 21600, RevocabilityUnknown},
 		"negative threshold":              {expiring(false, 3600), -1, RevocabilityUnknown},
 		"threshold 0":                     {expiring(false, 3600), 0, Revocable},
 		"expiry before issued_at":         {expiring(false, -10), 21600, RevocabilityUnknown},
@@ -285,7 +285,7 @@ func TestRevocability_ReferenceTokenWithoutDetails(t *testing.T) {
 }
 
 func TestRevocability_NotForInvalidTokens(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.version, fake.status = http.StatusUnauthorized, http.StatusUnauthorized
 	cmd := newTestCommand(token, fake)
 	require.Error(t, cmd.Run())
@@ -294,7 +294,7 @@ func TestRevocability_NotForInvalidTokens(t *testing.T) {
 }
 
 func TestRevocability_NotForUnverifiedTokens(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.versionErr, fake.detailsErr = errors.New("connection refused"), errors.New("connection refused")
 	cmd := newTestCommand(token, fake)
 	require.Error(t, cmd.Run())
@@ -313,7 +313,7 @@ func TestRevocability_NotForApiKeys(t *testing.T) {
 }
 
 func TestRevocability_FailedCallsKeepTheVerdict(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.sharedConfigErr = errors.New("connection refused")
 	cmd := newTestCommand(token, fake)
 	require.NoError(t, cmd.Run())
@@ -322,7 +322,7 @@ func TestRevocability_FailedCallsKeepTheVerdict(t *testing.T) {
 }
 
 func TestRevocability_IsTheLastJsonField(t *testing.T) {
-	token, fake := jwtWithLifetime(t, 3600, nil)
+	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.status = http.StatusNotFound
 	cmd := newTestCommand(token, fake)
 	require.NoError(t, cmd.Run())

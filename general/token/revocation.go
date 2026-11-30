@@ -64,8 +64,8 @@ func (c *AccessTokenVerifyCommand) revocability() Revocability {
 	if refreshable, known := c.refreshable(); known && refreshable {
 		return Revocable
 	}
-	lifetime, lifetimeKnown := c.lifetime()
-	if threshold == 0 || threshold > 0 && lifetimeKnown && lifetime >= threshold {
+	lifespan, lifespanKnown := c.lifespan()
+	if threshold == 0 || threshold > 0 && lifespanKnown && lifespan >= threshold {
 		return Revocable
 	}
 	if !c.tokenDetails.fetched {
@@ -75,7 +75,7 @@ func (c *AccessTokenVerifyCommand) revocability() Revocability {
 	switch {
 	case refreshableKnown && refreshable:
 		return Revocable
-	case threshold > 0 && !lifetimeKnown, mark == cantCheckMark, !refreshableKnown, c.result.Format == TokenFormatReference:
+	case threshold > 0 && !lifespanKnown, mark == cantCheckMark, !refreshableKnown, c.result.Format == TokenFormatReference:
 		return RevocabilityUnknown
 	default:
 		return NonRevocable
@@ -90,11 +90,11 @@ func (c *AccessTokenVerifyCommand) neverExpires() bool {
 	return details != nil && (details.Expiry == nil || *details.Expiry == 0)
 }
 
-func (c *AccessTokenVerifyCommand) lifetime() (int64, bool) {
+func (c *AccessTokenVerifyCommand) lifespan() (int64, bool) {
 	if c.result.Format == TokenFormatJWT {
 		issuedAt := int64(c.payload.Iat)
-		lifetime := int64(c.payload.Exp) - issuedAt
-		return lifetime, issuedAt > 0 && lifetime >= 1
+		lifespan := int64(c.payload.Exp) - issuedAt
+		return lifespan, issuedAt > 0 && lifespan >= 1
 	}
 	details := c.tokenDetails.details
 	if details == nil || details.Expiry == nil || *details.Expiry <= *details.IssuedAt {

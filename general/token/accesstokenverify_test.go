@@ -33,6 +33,9 @@ type fakeAccessClient struct {
 	versionErr              error
 	artifactoryVersionCalls int
 	errorBody               string
+	sharedConfig            *services.SharedConfig
+	sharedConfigErr         error
+	sharedConfigCalls       int
 }
 
 func fakeResponseError(status int, api string, body string) error {
@@ -83,7 +86,7 @@ func newTestCommand(token string, fake *fakeAccessClient) *AccessTokenVerifyComm
 func validSetup(t *testing.T) (*rsa.PrivateKey, *fakeAccessClient) {
 	certB64, key := tokentest.GenerateTestCert(t)
 	details := &services.TokenDetails{TokenId: "id-1", Subject: testUserSub, Scope: "applied-permissions/user"}
-	return key, &fakeAccessClient{cert: certB64, status: http.StatusOK, details: details, version: http.StatusOK}
+	return key, &fakeAccessClient{cert: certB64, status: http.StatusOK, details: details, version: http.StatusOK, sharedConfig: sharedConfigWithThreshold(21600)}
 }
 
 func TestVerify_ValidIdentityToken(t *testing.T) {
@@ -240,6 +243,9 @@ func TestVerify_RefreshableProfile_NeverRefreshes(t *testing.T) {
 		case "/access/api/v1/tokens/me":
 			serverCalls = append(serverCalls, r.URL.Path+" "+r.Header.Get("Authorization"))
 			_, _ = w.Write([]byte(`{"token_id":"id-1","subject":"jfac@01h/users/alice","scope":"applied-permissions/user"}`))
+		case "/access/api/v1/config/shared":
+			assert.Empty(t, r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"token_revocable_expiry_threshold":21600}`))
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusTeapot)

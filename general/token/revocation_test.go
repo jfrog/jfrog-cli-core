@@ -328,5 +328,5 @@ func TestRevocability_IsTheLastJsonField(t *testing.T) {
 	require.NoError(t, cmd.Run())
 	data, err := json.Marshal(cmd.Result())
 	require.NoError(t, err)
-	assert.True(t, strings.HasSuffix(string(data), `"revocability":"non-revocable"}`), string(data))
+	assert.True(t, strings.HasSuffix(string(data), `"revocability":"Non-revocable"}`), string(data))
 }

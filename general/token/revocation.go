@@ -13,9 +13,9 @@ import (
 type Revocability string
 
 const (
-	Revocable           Revocability = "revocable"
-	NonRevocable        Revocability = "non-revocable"
-	RevocabilityUnknown Revocability = "unknown"
+	Revocable           Revocability = "Revocable"
+	NonRevocable        Revocability = "Non-revocable"
+	RevocabilityUnknown Revocability = "Unknown"
 )
 
 type revocableMark int

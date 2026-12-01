@@ -1,23 +1,16 @@
 package token
 
 import (
-	"crypto"
-	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jfrog/jfrog-cli-core/v2/general/token/tokentest"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/jfrog/jfrog-client-go/access/services"
@@ -26,60 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var (
-	GenerateTestCert = generateTestCert
-	SignToken        = signToken
-	ValidHeader      = validHeader
-	ValidClaims      = validClaims
-)
-
 var testNow = time.Unix(1_800_000_000, 0)
-
-func generateTestCert(t *testing.T) (string, *rsa.PrivateKey) {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	require.NoError(t, err)
-	return base64.StdEncoding.EncodeToString(certDER), key
-}
-
-func signToken(t *testing.T, key *rsa.PrivateKey, header, claims map[string]interface{}) string {
-	t.Helper()
-	encode := func(v interface{}) string {
-		data, err := json.Marshal(v)
-		require.NoError(t, err)
-		return base64.RawURLEncoding.EncodeToString(data)
-	}
-	signingInput := encode(header) + "." + encode(claims)
-	digest := sha256.Sum256([]byte(signingInput))
-	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-	require.NoError(t, err)
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
-}
-
-func validHeader() map[string]interface{} {
-	return map[string]interface{}{"alg": "RS256", "typ": "JWT", "ver": "2", "kid": "test-kid"}
-}
-
-func validClaims(now time.Time) map[string]interface{} {
-	return map[string]interface{}{
-		"jti": "test-jti",
-		"sub": testUserSub,
-		"aud": "*@*",
-		"scp": "applied-permissions/user",
-		"iss": "jfac@01ftqhpvg3kn760kg8qbt411qy",
-		"iat": now.Add(-time.Minute).Unix(),
-		"exp": now.Add(time.Hour).Unix(),
-		"ext": `{"revocable":"true"}`,
-	}
-}
 
 type fakeAccessClient struct {
 	cert                    string
@@ -141,14 +81,14 @@ func newTestCommand(token string, fake *fakeAccessClient) *AccessTokenVerifyComm
 }
 
 func validSetup(t *testing.T) (*rsa.PrivateKey, *fakeAccessClient) {
-	certB64, key := generateTestCert(t)
+	certB64, key := tokentest.GenerateTestCert(t)
 	details := &services.TokenDetails{TokenId: "id-1", Subject: testUserSub, Scope: "applied-permissions/user"}
 	return key, &fakeAccessClient{cert: certB64, status: http.StatusOK, details: details, version: http.StatusOK}
 }
 
 func TestVerify_ValidIdentityToken(t *testing.T) {
 	key, fake := validSetup(t)
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow)), fake)
 	require.NoError(t, cmd.Run())
 	assert.True(t, cmd.Result().Valid)
 	assert.Equal(t, []TokenType{TokenTypeIdentity}, cmd.Result().Types)
@@ -159,9 +99,9 @@ func TestVerify_ValidIdentityToken(t *testing.T) {
 
 func TestVerify_InvalidHeader_NoNetworkCalls(t *testing.T) {
 	key, fake := validSetup(t)
-	header := validHeader()
+	header := tokentest.ValidHeader()
 	header["ver"] = "1"
-	cmd := newTestCommand(signToken(t, key, header, validClaims(testNow)), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, header, tokentest.ValidClaims(testNow)), fake)
 	assert.ErrorContains(t, cmd.Run(), `expected ver "2"`)
 	assert.Zero(t, fake.rootCalls+fake.artifactoryVersionCalls+fake.detailsCalls)
 	assert.NotNil(t, cmd.Result().Payload)
@@ -169,7 +109,7 @@ func TestVerify_InvalidHeader_NoNetworkCalls(t *testing.T) {
 
 func TestVerify_NoConfiguredServer(t *testing.T) {
 	key, fake := validSetup(t)
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow)), fake)
 	cmd.SetServerDetails(&config.ServerDetails{})
 	assert.ErrorContains(t, cmd.Run(), "no JFrog server")
 	assert.NotNil(t, cmd.Result().Payload)
@@ -178,24 +118,24 @@ func TestVerify_NoConfiguredServer(t *testing.T) {
 
 func TestVerify_BadSignature_TokenNotSentToServer(t *testing.T) {
 	_, fake := validSetup(t)
-	_, otherKey := generateTestCert(t)
-	cmd := newTestCommand(signToken(t, otherKey, validHeader(), validClaims(testNow)), fake)
+	_, otherKey := tokentest.GenerateTestCert(t)
+	cmd := newTestCommand(tokentest.SignToken(t, otherKey, tokentest.ValidHeader(), tokentest.ValidClaims(testNow)), fake)
 	assert.ErrorContains(t, cmd.Run(), "invalid signature")
 	assert.Zero(t, fake.artifactoryVersionCalls+fake.detailsCalls)
 }
 
 func TestVerify_MissingSub_BeforeServerCheck(t *testing.T) {
 	key, fake := validSetup(t)
-	claims := validClaims(testNow)
+	claims := tokentest.ValidClaims(testNow)
 	delete(claims, "sub")
-	cmd := newTestCommand(signToken(t, key, validHeader(), claims), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), claims), fake)
 	assert.ErrorContains(t, cmd.Run(), "missing required field: sub")
 	assert.Zero(t, fake.artifactoryVersionCalls+fake.detailsCalls)
 }
 
 func TestVerify_Expired_BeforeServerCheck(t *testing.T) {
 	key, fake := validSetup(t)
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow.Add(-2*time.Hour))), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow.Add(-2*time.Hour))), fake)
 	assert.ErrorContains(t, cmd.Run(), "token expired at")
 	assert.Zero(t, fake.artifactoryVersionCalls+fake.detailsCalls)
 	assert.False(t, cmd.Result().Valid)
@@ -204,15 +144,15 @@ func TestVerify_Expired_BeforeServerCheck(t *testing.T) {
 
 func TestVerify_NoExpiry_Valid(t *testing.T) {
 	key, fake := validSetup(t)
-	claims := validClaims(testNow)
+	claims := tokentest.ValidClaims(testNow)
 	delete(claims, "exp")
-	assert.NoError(t, newTestCommand(signToken(t, key, validHeader(), claims), fake).Run())
+	assert.NoError(t, newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), claims), fake).Run())
 }
 
 func TestVerify_RootCertFetchFails(t *testing.T) {
 	key, fake := validSetup(t)
 	fake.rootErr = errors.New("boom")
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow)), fake)
 	assert.ErrorContains(t, cmd.Run(), "GET /access/api/v1/cert/root")
 }
 
@@ -241,9 +181,9 @@ func TestVerify_TypesComeFromScopesOnly(t *testing.T) {
 		{"jffe@000", "internal:impersonation/user/admin " + AdminScope, `{"sid":"s1"}`, []TokenType{TokenTypeInternal, TokenTypeAdmin}},
 	} {
 		key, fake := validSetup(t)
-		claims := validClaims(testNow)
+		claims := tokentest.ValidClaims(testNow)
 		claims["sub"], claims["scp"], claims["ext"] = tc.sub, tc.scp, tc.ext
-		cmd := newTestCommand(signToken(t, key, validHeader(), claims), fake)
+		cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), claims), fake)
 		require.NoError(t, cmd.Run(), tc.sub)
 		assert.Equal(t, tc.want, cmd.Result().Types, tc.sub)
 	}
@@ -288,7 +228,7 @@ func TestVerify_ApiKeyIsCheckedLikeAReferenceToken(t *testing.T) {
 
 func TestVerify_RefreshableProfile_NeverRefreshes(t *testing.T) {
 	t.Setenv(coreutils.HomeDir, t.TempDir())
-	certB64, key := generateTestCert(t)
+	certB64, key := tokentest.GenerateTestCert(t)
 	var serverCalls []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -309,12 +249,12 @@ func TestVerify_RefreshableProfile_NeverRefreshes(t *testing.T) {
 
 	now := time.Now()
 	nearExpiry := func(lifetime, left time.Duration) string {
-		claims := validClaims(now)
+		claims := tokentest.ValidClaims(now)
 		claims["iat"] = now.Add(left - lifetime).Unix()
 		claims["exp"] = now.Add(left).Unix()
-		return signToken(t, key, validHeader(), claims)
+		return tokentest.SignToken(t, key, tokentest.ValidHeader(), claims)
 	}
-	noExpiry := validClaims(now)
+	noExpiry := tokentest.ValidClaims(now)
 	delete(noExpiry, "exp")
 	profileToken := nearExpiry(10*time.Minute, 5*time.Minute)
 	require.NoError(t, config.SaveServersConf([]*config.ServerDetails{{
@@ -329,7 +269,7 @@ func TestVerify_RefreshableProfile_NeverRefreshes(t *testing.T) {
 	for name, token := range map[string]string{
 		"10m lifetime, 5m left": nearExpiry(10*time.Minute, 5*time.Minute),
 		"1h lifetime, 20m left": nearExpiry(time.Hour, 20*time.Minute),
-		"no exp":                signToken(t, key, validHeader(), noExpiry),
+		"no exp":                tokentest.SignToken(t, key, tokentest.ValidHeader(), noExpiry),
 		"profile's own token":   profileToken,
 		"reference token":       "opaqueReferenceValue",
 	} {
@@ -382,7 +322,7 @@ func TestTokenUnderInvestigationDetails_KeepsOnlyUrlAndClientCert(t *testing.T) 
 
 func TestVerify_ServerDetailsHasNoRefreshTokens(t *testing.T) {
 	key, fake := validSetup(t)
-	cmd := newTestCommand(signToken(t, key, validHeader(), validClaims(testNow)), fake)
+	cmd := newTestCommand(tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow)), fake)
 	profile := &config.ServerDetails{
 		ServerId:                "p",
 		Url:                     "https://jpd.example/",
@@ -412,14 +352,14 @@ func TestVerify_ServerDetailsHasNoRefreshTokens(t *testing.T) {
 
 func TestVerify_Status(t *testing.T) {
 	expired := func(t *testing.T, key *rsa.PrivateKey) string {
-		return signToken(t, key, validHeader(), validClaims(testNow.Add(-2*time.Hour)))
+		return tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow.Add(-2*time.Hour)))
 	}
 	valid := func(t *testing.T, key *rsa.PrivateKey) string {
-		return signToken(t, key, validHeader(), validClaims(testNow))
+		return tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow))
 	}
 	forged := func(t *testing.T, _ *rsa.PrivateKey) string {
-		_, otherKey := generateTestCert(t)
-		return signToken(t, otherKey, validHeader(), validClaims(testNow))
+		_, otherKey := tokentest.GenerateTestCert(t)
+		return tokentest.SignToken(t, otherKey, tokentest.ValidHeader(), tokentest.ValidClaims(testNow))
 	}
 	reference := func(*testing.T, *rsa.PrivateKey) string { return "opaqueReferenceValue" }
 	for _, tc := range []struct {
@@ -520,7 +460,7 @@ func TestVerify_ServerChecks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key, fake := validSetup(t)
 			fake.version, fake.versionErr, fake.status, fake.detailsErr, fake.errorBody = tc.versionStatus, tc.versionErr, tc.detailsStatus, tc.detailsErr, body
-			token := signToken(t, key, validHeader(), validClaims(testNow))
+			token := tokentest.SignToken(t, key, tokentest.ValidHeader(), tokentest.ValidClaims(testNow))
 			if tc.reference {
 				token = "opaqueReferenceValue"
 			}

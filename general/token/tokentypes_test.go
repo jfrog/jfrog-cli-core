@@ -3,10 +3,11 @@ package token
 import (
 	"testing"
 
+	"github.com/jfrog/jfrog-cli-core/v2/general/token/tokentest"
 	"github.com/stretchr/testify/assert"
 )
 
-const testUserSub = "jfac@01ftqhpvg3kn760kg8qbt411qy/users/admin"
+const testUserSub = tokentest.UserSub
 
 func TestIdentify_SingleScope(t *testing.T) {
 	for _, tc := range []struct {

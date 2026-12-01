@@ -8,6 +8,7 @@ import (
 
 	"github.com/jfrog/jfrog-cli-core/v2/common/commands"
 	"github.com/jfrog/jfrog-cli-core/v2/general/token"
+	"github.com/jfrog/jfrog-cli-core/v2/general/token/tokentest"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/stretchr/testify/assert"
@@ -17,7 +18,7 @@ import (
 func TestVerify_Exec_UsageReportingNeverRefreshes(t *testing.T) {
 	t.Setenv(coreutils.HomeDir, t.TempDir())
 	t.Setenv(coreutils.ReportUsage, "true")
-	certB64, key := token.GenerateTestCert(t)
+	certB64, key := tokentest.GenerateTestCert(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/access/api/v1/cert/root":
@@ -35,10 +36,10 @@ func TestVerify_Exec_UsageReportingNeverRefreshes(t *testing.T) {
 
 	now := time.Now()
 	nearExpiry := func() string {
-		claims := token.ValidClaims(now)
+		claims := tokentest.ValidClaims(now)
 		claims["iat"] = now.Add(-5 * time.Minute).Unix()
 		claims["exp"] = now.Add(5 * time.Minute).Unix()
-		return token.SignToken(t, key, token.ValidHeader(), claims)
+		return tokentest.SignToken(t, key, tokentest.ValidHeader(), claims)
 	}
 	profileToken := nearExpiry()
 	require.NoError(t, config.SaveServersConf([]*config.ServerDetails{{

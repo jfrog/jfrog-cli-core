@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jfrog/jfrog-cli-core/v2/general/token/tokentest"
 	"github.com/jfrog/jfrog-client-go/access/services"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +33,7 @@ func usableDetails(refreshable bool) *services.TokenDetails {
 
 func jwtWithLifespan(t *testing.T, lifespan int64, ext interface{}) (string, *fakeAccessClient) {
 	key, fake := validSetup(t)
-	claims := validClaims(testNow)
+	claims := tokentest.ValidClaims(testNow)
 	exp := testNow.Add(time.Hour).Unix()
 	claims["exp"], claims["iat"] = exp, exp-lifespan
 	if ext == nil {
@@ -40,7 +41,7 @@ func jwtWithLifespan(t *testing.T, lifespan int64, ext interface{}) (string, *fa
 	} else {
 		claims["ext"] = ext
 	}
-	return signToken(t, key, validHeader(), claims), fake
+	return tokentest.SignToken(t, key, tokentest.ValidHeader(), claims), fake
 }
 
 func revocabilityOf(t *testing.T, token string, fake *fakeAccessClient) Revocability {
@@ -91,14 +92,14 @@ func TestRevocableMark(t *testing.T) {
 func TestRevocability_NeverExpiringJwtNeedsNoCalls(t *testing.T) {
 	for _, exp := range []interface{}{nil, 0} {
 		key, fake := validSetup(t)
-		claims := validClaims(testNow)
+		claims := tokentest.ValidClaims(testNow)
 		delete(claims, "ext")
 		if exp == nil {
 			delete(claims, "exp")
 		} else {
 			claims["exp"] = exp
 		}
-		assert.Equal(t, Revocable, revocabilityOf(t, signToken(t, key, validHeader(), claims), fake), exp)
+		assert.Equal(t, Revocable, revocabilityOf(t, tokentest.SignToken(t, key, tokentest.ValidHeader(), claims), fake), exp)
 		assert.Zero(t, fake.sharedConfigCalls)
 		assert.Zero(t, fake.detailsCalls)
 	}
@@ -210,11 +211,11 @@ func TestRevocability_InvalidExtIsIgnored(t *testing.T) {
 func TestRevocability_UnknownJwtLifespan(t *testing.T) {
 	for _, iat := range []int64{-1, -9_000_000_000} {
 		key, fake := validSetup(t)
-		claims := validClaims(testNow)
+		claims := tokentest.ValidClaims(testNow)
 		delete(claims, "ext")
 		claims["iat"] = iat
 		fake.status = http.StatusNotFound
-		token := signToken(t, key, validHeader(), claims)
+		token := tokentest.SignToken(t, key, tokentest.ValidHeader(), claims)
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake), iat)
 		fake.sharedConfig = sharedConfigWithThreshold(0)
 		assert.Equal(t, Revocable, revocabilityOf(t, token, fake), iat)

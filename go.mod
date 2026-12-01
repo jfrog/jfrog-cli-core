@@ -1,6 +1,6 @@
 module github.com/jfrog/jfrog-cli-core/v2
 
-go 1.26.10
+go 1.27.4
 
 require github.com/c-bata/go-prompt v0.2.6 // Should not be updated to 0.2.6 due to a bug (https://github.com/jfrog/jfrog-cli-core/pull/372)
 
@@ -13,7 +13,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gookit/color v1.6.1
 	github.com/jedib0t/go-pretty/v6 v6.8.3
-	github.com/jfrog/build-info-go v1.13.1-0.20260429070557-93b98034d295
+	github.com/jfrog/build-info-go v1.13.1-0.20261119035914-0b17e15171f8
 	github.com/jfrog/gofrog v1.7.7
 	github.com/jfrog/jfrog-client-go v1.55.1-0.20261201094025-f76c665c8a45
 	github.com/magiconair/properties v1.18.11

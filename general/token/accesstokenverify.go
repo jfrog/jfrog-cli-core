@@ -115,6 +115,7 @@ func (c *AccessTokenVerifyCommand) Result() *AccessTokenVerifyResult {
 
 func (c *AccessTokenVerifyCommand) Run() error {
 	c.result = &AccessTokenVerifyResult{}
+	c.payload, c.tokenDetails = nil, ownTokenDetails{}
 	if err := c.verify(); err != nil {
 		c.result.Error = err.Error()
 		c.result.Status = VerifyStatusInvalid

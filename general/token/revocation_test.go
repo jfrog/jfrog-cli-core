@@ -19,6 +19,8 @@ func (f *fakeAccessClient) GetSharedConfig() (*services.SharedConfig, error) {
 	return f.sharedConfig, f.sharedConfigErr
 }
 
+const accessNotFoundBody = `{"errors":[{"code":"NOT_FOUND","message":"HTTP 404 Not Found","detail":"Not Found"}]}`
+
 func sharedConfigWithThreshold(threshold int64) *services.SharedConfig {
 	return &services.SharedConfig{TokenRevocableExpiryThreshold: &threshold}
 }
@@ -330,4 +332,22 @@ func TestRevocability_IsTheLastJsonField(t *testing.T) {
 	data, err := json.Marshal(cmd.Result())
 	require.NoError(t, err)
 	assert.True(t, strings.HasSuffix(string(data), `"revocability":"Non-revocable"}`), string(data))
+}
+
+func TestRevocability_RunDoesNotReuseThePreviousTokensDetails(t *testing.T) {
+	key, fake := validSetup(t)
+	token := func(jti string) string {
+		claims := tokentest.ValidClaims(testNow)
+		claims["jti"] = jti
+		delete(claims, "ext")
+		return tokentest.SignToken(t, key, tokentest.ValidHeader(), claims)
+	}
+	fake.version, fake.details = http.StatusForbidden, usableDetails(true)
+	cmd := newTestCommand(token("refreshable"), fake)
+	require.NoError(t, cmd.Run())
+	require.Equal(t, Revocable, cmd.Result().Revocability)
+
+	fake.version, fake.status, fake.errorBody = http.StatusOK, http.StatusNotFound, accessNotFoundBody
+	require.NoError(t, cmd.SetToken(token("not-stored")).Run())
+	assert.Equal(t, NonRevocable, cmd.Result().Revocability)
 }

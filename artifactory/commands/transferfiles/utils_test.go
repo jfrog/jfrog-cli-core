@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,7 +20,6 @@ import (
 	artifactoryutils "github.com/jfrog/jfrog-cli-core/v2/artifactory/utils"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/tests"
-	"github.com/jfrog/jfrog-client-go/artifactory/services"
 	"github.com/jfrog/jfrog-client-go/artifactory/services/utils"
 	"github.com/jfrog/jfrog-client-go/utils/io/fileutils"
 	"github.com/jfrog/jfrog-client-go/utils/log"
@@ -138,50 +138,165 @@ func TestGetMaxUniqueSnapshots(t *testing.T) {
 	}
 }
 
+// recordedRequest is a request received by a recording mock server.
+type recordedRequest struct {
+	method string
+	uri    string
+	body   map[string]any
+}
+
+// newRecordingServer starts a mock Artifactory that records every request it gets.
+// GET requests of repository configurations are answered with getResponses[<repo key>] (404 if missing),
+// and any other request is answered with 200.
+func newRecordingServer(t *testing.T, getResponses map[string]string) (*httptest.Server, *config.ServerDetails, func() []recordedRequest) {
+	var mutex sync.Mutex
+	var requests []recordedRequest
+	testServer, serverDetails := createMockServer(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		request := recordedRequest{method: r.Method, uri: r.RequestURI}
+		if len(body) > 0 {
+			assert.NoError(t, json.Unmarshal(body, &request.body))
+		}
+		mutex.Lock()
+		requests = append(requests, request)
+		mutex.Unlock()
+
+		if r.Method == http.MethodGet {
+			response, ok := getResponses[strings.TrimPrefix(r.RequestURI, "/api/repositories/")]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, err = fmt.Fprint(w, response)
+			assert.NoError(t, err)
+			return
+		}
+		_, err = fmt.Fprint(w, "Repository updated successfully.")
+		assert.NoError(t, err)
+	})
+	return testServer, serverDetails, func() []recordedRequest {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return append([]recordedRequest(nil), requests...)
+	}
+}
+
+// assertMaxUniqueUpdate asserts that the request is a partial update that contains exactly the repository key, its
+// package type and the new max unique snapshots/tags value. In particular, the repository class ('rclass') must never
+// be sent: Artifactory rejects an 'rclass' that differs from the target's stored class (e.g. a federated source with
+// a local-typed target on SaaS 7.177.2+), and any other field would override the target's configuration.
+func assertMaxUniqueUpdate(t *testing.T, request recordedRequest, repoKey, packageType string, expectedValue int) {
+	assert.Equal(t, http.MethodPost, request.method)
+	assert.Equal(t, "/api/repositories/"+repoKey, request.uri)
+	valueKey := "maxUniqueSnapshots"
+	if packageType == docker {
+		valueKey = "maxUniqueTags"
+	}
+	assert.Equal(t, map[string]any{"key": repoKey, "packageType": strings.ToLower(packageType), valueKey: float64(expectedValue)}, request.body)
+	assert.NotContains(t, request.body, "rclass")
+}
+
 func TestUpdateMaxUniqueSnapshots(t *testing.T) {
 	packageTypes := []string{conan, maven, gradle, nuget, ivy, sbt, docker}
 
-	testServer, serverDetails := createMockServer(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		body, err := io.ReadAll(r.Body)
-		assert.NoError(t, err)
-		repoDetails := &services.RepositoryDetails{}
-		assert.NoError(t, json.Unmarshal(body, repoDetails))
-		packageType := repoDetails.PackageType
-
-		expectedPackageType := strings.TrimPrefix(r.RequestURI, "/api/repositories/")
-		if strings.HasSuffix(expectedPackageType, "-local") {
-			expectedPackageType = strings.TrimSuffix(expectedPackageType, "-local")
-			assert.Equal(t, services.LocalRepositoryRepoType, repoDetails.Rclass)
-		} else {
-			expectedPackageType = strings.TrimSuffix(expectedPackageType, "-federated")
-			assert.Equal(t, services.FederatedRepositoryRepoType, repoDetails.Rclass)
-		}
-
-		assert.Equal(t, expectedPackageType, packageType)
-		switch repoDetails.PackageType {
-		case "docker":
-			assert.Contains(t, string(body), "\"maxUniqueTags\":5")
-		case "maven", "gradle", "nuget", "ivy", "sbt":
-			assert.Contains(t, string(body), "\"maxUniqueSnapshots\":5")
-		default:
-			assert.Fail(t, "tried to update the Max Unique Snapshots setting of a repository of an unsupported package type")
-		}
-		_, err = fmt.Fprintf(w, "Repository %s-local update successfully.", packageType)
-		assert.NoError(t, err)
-	})
+	testServer, serverDetails, getRequests := newRecordingServer(t, nil)
 	defer testServer.Close()
 
+	// The source repository type does not affect the request, and never the target's stored class. The "mismatch" case
+	// is the customer scenario: a FEDERATED source summary sent to a key which the target holds as a local repository.
+	repoTypes := []struct{ name, suffix, repoType string }{
+		{"local", "-local", "LOCAL"},
+		{"federated", "-federated", "FEDERATED"},
+		{"federated source, local target", "-local", "FEDERATED"},
+	}
 	for _, packageType := range packageTypes {
-		t.Run(packageType, func(t *testing.T) {
-			lowerPackageType := strings.ToLower(packageType)
-			repoSummary := &utils.RepositorySummary{RepoKey: lowerPackageType + "-local", PackageType: packageType, RepoType: "LOCAL"}
-			err := updateMaxUniqueSnapshots(context.Background(), serverDetails, repoSummary, 5, nil)
-			assert.NoError(t, err)
+		for _, repoType := range repoTypes {
+			t.Run(packageType+"/"+repoType.name, func(t *testing.T) {
+				repoKey := strings.ToLower(packageType) + repoType.suffix
+				before := len(getRequests())
+				repoSummary := &utils.RepositorySummary{RepoKey: repoKey, PackageType: packageType, RepoType: repoType.repoType}
+				assert.NoError(t, updateMaxUniqueSnapshots(context.Background(), serverDetails, repoSummary, 5, nil))
 
-			repoSummary = &utils.RepositorySummary{RepoKey: lowerPackageType + "-federated", PackageType: packageType, RepoType: "FEDERATED"}
-			err = updateMaxUniqueSnapshots(context.Background(), serverDetails, repoSummary, 5, nil)
+				requests := getRequests()[before:]
+				if packageType == conan {
+					// Unsupported package type: no request at all.
+					assert.Empty(t, requests)
+					return
+				}
+				if assert.Len(t, requests, 1) {
+					assertMaxUniqueUpdate(t, requests[0], repoKey, packageType, 5)
+				}
+			})
+		}
+	}
+}
+
+func TestHandleMaxUniqueSnapshots(t *testing.T) {
+	testCases := []struct {
+		name          string
+		packageType   string
+		repoType      string
+		sourceValue   int
+		expectUpdate  bool // The update to 0 at the beginning of the transfer
+		expectRestore bool
+	}{
+		{"maven source 5", maven, "LOCAL", 5, true, true},
+		{"docker source 5", docker, "LOCAL", 5, true, true},
+		{"federated maven source 5", maven, "FEDERATED", 5, true, true},
+		{"federated docker source 5", docker, "FEDERATED", 5, true, true},
+		{"maven source 0", maven, "LOCAL", 0, true, false},
+		{"docker source 0", docker, "LOCAL", 0, true, false},
+		{"unsupported package type", conan, "LOCAL", -1, false, false},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repoKey := "repo-" + strings.ToLower(testCase.repoType)
+			valueKey := "maxUniqueSnapshots"
+			if testCase.packageType == docker {
+				valueKey = "maxUniqueTags"
+			}
+			sourceResponse := fmt.Sprintf(`{"key":%q,"packageType":%q,"%s":%d}`, repoKey, testCase.packageType, valueKey, testCase.sourceValue)
+			sourceServer, sourceDetails, getSourceRequests := newRecordingServer(t, map[string]string{repoKey: sourceResponse})
+			defer sourceServer.Close()
+			targetServer, targetDetails, getTargetRequests := newRecordingServer(t, nil)
+			defer targetServer.Close()
+
+			tdc := &TransferFilesCommand{context: context.Background(), sourceServerDetails: sourceDetails, targetServerDetails: targetDetails}
+			repoSummary := &utils.RepositorySummary{RepoKey: repoKey, PackageType: testCase.packageType, RepoType: testCase.repoType}
+
+			// Beginning of the transfer: the setting is turned off in the target.
+			restoreFunc, err := tdc.handleMaxUniqueSnapshots(repoSummary)
 			assert.NoError(t, err)
+			targetRequests := getTargetRequests()
+			if testCase.expectUpdate {
+				if assert.Len(t, targetRequests, 1) {
+					assertMaxUniqueUpdate(t, targetRequests[0], repoKey, testCase.packageType, 0)
+				}
+			} else {
+				assert.Empty(t, targetRequests)
+			}
+			// The source is only read, never modified.
+			for _, request := range getSourceRequests() {
+				assert.Equal(t, http.MethodGet, request.method)
+			}
+
+			// End of the transfer: the setting is copied back from the source, only if it is not 0.
+			if !assert.NotNil(t, restoreFunc) {
+				return
+			}
+			assert.NoError(t, restoreFunc())
+			targetRequests = getTargetRequests()
+			switch {
+			case testCase.expectRestore:
+				if assert.Len(t, targetRequests, 2) {
+					assertMaxUniqueUpdate(t, targetRequests[1], repoKey, testCase.packageType, testCase.sourceValue)
+				}
+			case testCase.expectUpdate:
+				assert.Len(t, targetRequests, 1, "no restore request is expected")
+			default:
+				assert.Empty(t, targetRequests)
+			}
 		})
 	}
 }

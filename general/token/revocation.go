@@ -38,10 +38,29 @@ func newOwnTokenDetails(details *services.TokenDetails, err error) ownTokenDetai
 	switch {
 	case err == nil && usableTokenDetails(details):
 		outcome.details = details
-	case errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusNotFound:
+	case errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusNotFound && isTokenNotFound(responseErr.Body):
 		outcome.notFound = true
 	}
 	return outcome
+}
+
+// Access answers an unknown token with a "Not Found" detail. Any other 404 (e.g. from a gateway without the route)
+// doesn't show that the token isn't stored.
+func isTokenNotFound(body []byte) bool {
+	var response struct {
+		Errors []struct {
+			Detail string `json:"detail"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return false
+	}
+	for _, item := range response.Errors {
+		if strings.EqualFold(item.Detail, "Not Found") {
+			return true
+		}
+	}
+	return false
 }
 
 func usableTokenDetails(details *services.TokenDetails) bool {

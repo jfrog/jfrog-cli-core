@@ -145,7 +145,7 @@ func TestRevocability_Threshold(t *testing.T) {
 	} {
 		token, fake := jwtWithLifespan(t, tc.lifespan, nil)
 		fake.sharedConfig = sharedConfigWithThreshold(tc.threshold)
-		fake.status = http.StatusNotFound
+		fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), "threshold %d, lifespan %d", tc.threshold, tc.lifespan)
 		if tc.want == Revocable {
 			assert.Zero(t, fake.detailsCalls)
@@ -195,7 +195,7 @@ func TestRevocability_DetailsWithADecodeErrorAreUnknown(t *testing.T) {
 
 func TestRevocability_UncheckableMarkIsUnknown(t *testing.T) {
 	token, fake := jwtWithLifespan(t, 3600, `{"revocable":" true"}`)
-	fake.status = http.StatusNotFound
+	fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 	assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
 }
 
@@ -206,7 +206,7 @@ func TestRevocability_UncheckableMarkDoesNotHideARevocableLifespan(t *testing.T)
 
 func TestRevocability_InvalidExtIsIgnored(t *testing.T) {
 	token, fake := jwtWithLifespan(t, 3600, `{"revocable":true} x`)
-	fake.status = http.StatusNotFound
+	fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 	assert.Equal(t, NonRevocable, revocabilityOf(t, token, fake))
 }
 
@@ -216,7 +216,7 @@ func TestRevocability_UnknownJwtLifespan(t *testing.T) {
 		claims := tokentest.ValidClaims(testNow)
 		delete(claims, "ext")
 		claims["iat"] = iat
-		fake.status = http.StatusNotFound
+		fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 		token := tokentest.SignToken(t, key, tokentest.ValidHeader(), claims)
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake), iat)
 		fake.sharedConfig = sharedConfigWithThreshold(0)
@@ -277,7 +277,7 @@ func TestRevocability_ReferenceTokenNeverExpiringNeedsNoThreshold(t *testing.T) 
 func TestRevocability_ReferenceTokenWithoutDetails(t *testing.T) {
 	for _, threshold := range []int64{21600, -1} {
 		_, fake := validSetup(t)
-		fake.status = http.StatusNotFound
+		fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 		fake.sharedConfig = sharedConfigWithThreshold(threshold)
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, "opaqueReferenceValue", fake), threshold)
 	}
@@ -326,7 +326,7 @@ func TestRevocability_FailedCallsKeepTheVerdict(t *testing.T) {
 
 func TestRevocability_IsTheLastJsonField(t *testing.T) {
 	token, fake := jwtWithLifespan(t, 3600, nil)
-	fake.status = http.StatusNotFound
+	fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 	cmd := newTestCommand(token, fake)
 	require.NoError(t, cmd.Run())
 	data, err := json.Marshal(cmd.Result())
@@ -350,4 +350,28 @@ func TestRevocability_RunDoesNotReuseThePreviousTokensDetails(t *testing.T) {
 	fake.version, fake.status, fake.errorBody = http.StatusOK, http.StatusNotFound, accessNotFoundBody
 	require.NoError(t, cmd.SetToken(token("not-stored")).Run())
 	assert.Equal(t, NonRevocable, cmd.Result().Revocability)
+}
+
+func TestRevocability_Only404WithANotFoundDetailMeansNotStored(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want Revocability
+	}{
+		{accessNotFoundBody, NonRevocable},
+		{`{"errors":[{"code":"NOT_FOUND","message":"HTTP 404 Not Found","detail":"NOT FOUND"}]}`, NonRevocable},
+		{`{"errors":[{"code":"NOT_FOUND","message":"HTTP 404 Not Found","detail":"not found"}]}`, NonRevocable},
+		{`{"errors":[{"code":"OTHER"},{"code":"NOT_FOUND","detail":"Not Found"}]}`, NonRevocable},
+		{`{"errors":[{"code":"NOT_FOUND","message":"HTTP 404 Not Found"}]}`, RevocabilityUnknown},
+		{`{"errors":[{"code":"NOT_FOUND","message":"HTTP 404 Not Found","detail":"Gone"}]}`, RevocabilityUnknown},
+		{`{"errors":[{"code":"NOT_FOUND","detail":" Not Found"}]}`, RevocabilityUnknown},
+		{`{"errors":[{"detail":null}]}`, RevocabilityUnknown},
+		{`{"errors":[]}`, RevocabilityUnknown},
+		{`{"detail":"Not Found"}`, RevocabilityUnknown},
+		{`<html><body>404 Not Found</body></html>`, RevocabilityUnknown},
+		{``, RevocabilityUnknown},
+	} {
+		token, fake := jwtWithLifespan(t, 3600, nil)
+		fake.status, fake.errorBody = http.StatusNotFound, tc.body
+		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), tc.body)
+	}
 }

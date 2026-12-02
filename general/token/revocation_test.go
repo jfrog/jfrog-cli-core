@@ -283,31 +283,50 @@ func TestRevocability_ReferenceTokenWithoutDetails(t *testing.T) {
 	assert.Equal(t, Revocable, revocabilityOf(t, "opaqueReferenceValue", fake))
 }
 
-func TestRevocability_NotForInvalidTokens(t *testing.T) {
+func TestRevocability_UnknownForInvalidTokens(t *testing.T) {
 	token, fake := jwtWithLifespan(t, 3600, nil)
 	fake.version, fake.status = http.StatusUnauthorized, http.StatusUnauthorized
 	cmd := newTestCommand(token, fake)
 	require.Error(t, cmd.Run())
-	assert.Empty(t, cmd.Result().Revocability)
+	assert.Equal(t, RevocabilityUnknown, cmd.Result().Revocability)
 	assert.Zero(t, fake.sharedConfigCalls)
 }
 
-func TestRevocability_NotForUnverifiedTokens(t *testing.T) {
-	token, fake := jwtWithLifespan(t, 3600, nil)
+func TestRevocability_ForUnverifiedTokens(t *testing.T) {
+	// tokens/me and the Artifactory version call fail, so the token can't be verified, but config/shared answers.
+	token, fake := jwtWithLifespan(t, 21600, nil)
 	fake.versionErr, fake.detailsErr = errors.New("connection refused"), errors.New("connection refused")
 	cmd := newTestCommand(token, fake)
 	require.Error(t, cmd.Run())
 	assert.Equal(t, VerifyStatusUnverified, cmd.Result().Status)
-	assert.Empty(t, cmd.Result().Revocability)
-	assert.Zero(t, fake.sharedConfigCalls)
+	assert.Equal(t, Revocable, cmd.Result().Revocability)
+	assert.Equal(t, 1, fake.sharedConfigCalls)
 }
 
-func TestRevocability_NotForApiKeys(t *testing.T) {
+func TestRevocability_UnverifiedTokenWhoseServerIsDownIsUnknown(t *testing.T) {
+	token, fake := jwtWithLifespan(t, 3600, nil)
+	fake.versionErr, fake.detailsErr = errors.New("connection refused"), errors.New("connection refused")
+	fake.sharedConfigErr = errors.New("connection refused")
+	cmd := newTestCommand(token, fake)
+	require.Error(t, cmd.Run())
+	assert.Equal(t, VerifyStatusUnverified, cmd.Result().Status)
+	assert.Equal(t, RevocabilityUnknown, cmd.Result().Revocability)
+}
+
+func TestRevocability_UnknownWithoutAServer(t *testing.T) {
+	token, _ := jwtWithLifespan(t, 3600, nil)
+	cmd := NewAccessTokenVerifyCommand().SetToken(token)
+	require.Error(t, cmd.Run())
+	assert.Equal(t, VerifyStatusUnverified, cmd.Result().Status)
+	assert.Equal(t, RevocabilityUnknown, cmd.Result().Revocability)
+}
+
+func TestRevocability_UnknownForApiKeys(t *testing.T) {
 	_, fake := validSetup(t)
 	fake.status = http.StatusUnauthorized
 	cmd := newTestCommand("AKCp8"+strings.Repeat("x", 68), fake)
 	require.NoError(t, cmd.Run())
-	assert.Empty(t, cmd.Result().Revocability)
+	assert.Equal(t, RevocabilityUnknown, cmd.Result().Revocability)
 	assert.Zero(t, fake.sharedConfigCalls)
 }
 

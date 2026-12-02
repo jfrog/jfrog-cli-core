@@ -114,23 +114,31 @@ func (c *AccessTokenVerifyCommand) Result() *AccessTokenVerifyResult {
 }
 
 func (c *AccessTokenVerifyCommand) Run() error {
-	c.result = &AccessTokenVerifyResult{}
-	c.payload, c.tokenDetails = nil, ownTokenDetails{}
+	// Revocability stays Unknown when it can't be decided, e.g. when the server rejected the token or couldn't be reached.
+	c.result = &AccessTokenVerifyResult{Revocability: RevocabilityUnknown}
+	c.payload, c.tokenDetails, c.client = nil, ownTokenDetails{}, nil
 	if err := c.verify(); err != nil {
 		c.result.Error = err.Error()
 		c.result.Status = VerifyStatusInvalid
 		var unverified *unverifiedError
 		if errors.As(err, &unverified) {
 			c.result.Status = VerifyStatusUnverified
+			// The server couldn't confirm the token, but it may still answer the revocability calls.
+			c.setRevocability()
 		}
 		return err
 	}
 	c.result.Valid = true
 	c.result.Status = VerifyStatusValid
-	if !httpclient.IsApiKey(c.token) {
-		c.result.Revocability = c.revocability()
-	}
+	c.setRevocability()
 	return nil
+}
+
+func (c *AccessTokenVerifyCommand) setRevocability() {
+	if c.client == nil || httpclient.IsApiKey(c.token) {
+		return
+	}
+	c.result.Revocability = c.revocability()
 }
 
 type unverifiedError struct {

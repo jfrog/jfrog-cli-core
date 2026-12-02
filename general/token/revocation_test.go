@@ -119,15 +119,15 @@ func TestRevocability_ThresholdUnavailableIsUnknown(t *testing.T) {
 		token, fake := jwtWithLifespan(t, 3600, `{"revocable":true}`)
 		fake.sharedConfig, fake.sharedConfigErr = tc.config, tc.err
 		assert.Equal(t, RevocabilityUnknown, revocabilityOf(t, token, fake))
-		assert.Zero(t, fake.detailsCalls)
+		assert.Equal(t, 1, fake.detailsCalls)
 	}
 }
 
-func TestRevocability_MarkedJwtIsRevocableWithoutTokenDetails(t *testing.T) {
+func TestRevocability_MarkedJwtIsRevocable(t *testing.T) {
 	token, fake := jwtWithLifespan(t, 3600, `{"revocable":"TRUE"}`)
 	assert.Equal(t, Revocable, revocabilityOf(t, token, fake))
 	assert.Equal(t, 1, fake.sharedConfigCalls)
-	assert.Zero(t, fake.detailsCalls)
+	assert.Equal(t, 1, fake.detailsCalls)
 }
 
 func TestRevocability_Threshold(t *testing.T) {
@@ -147,11 +147,7 @@ func TestRevocability_Threshold(t *testing.T) {
 		fake.sharedConfig = sharedConfigWithThreshold(tc.threshold)
 		fake.status, fake.errorBody = http.StatusNotFound, accessNotFoundBody
 		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), "threshold %d, lifespan %d", tc.threshold, tc.lifespan)
-		if tc.want == Revocable {
-			assert.Zero(t, fake.detailsCalls)
-		} else {
-			assert.Equal(t, 1, fake.detailsCalls)
-		}
+		assert.Equal(t, 1, fake.detailsCalls)
 	}
 }
 
@@ -374,4 +370,21 @@ func TestRevocability_Only404WithANotFoundDetailMeansNotStored(t *testing.T) {
 		fake.status, fake.errorBody = http.StatusNotFound, tc.body
 		assert.Equal(t, tc.want, revocabilityOf(t, token, fake), tc.body)
 	}
+}
+
+func TestRevocability_RefreshableIsRevocableWithoutTheThreshold(t *testing.T) {
+	token, fake := jwtWithLifespan(t, 3600, nil)
+	fake.details = usableDetails(true)
+	fake.sharedConfigErr = errors.New("unexpected status 503")
+	assert.Equal(t, Revocable, revocabilityOf(t, token, fake))
+	assert.Zero(t, fake.sharedConfigCalls)
+	assert.Equal(t, 1, fake.detailsCalls)
+
+	_, fake = validSetup(t)
+	fake.details = usableDetails(true)
+	fake.details.Expiry = int64Ptr(*fake.details.IssuedAt + 60)
+	fake.sharedConfigErr = errors.New("unexpected status 503")
+	assert.Equal(t, Revocable, revocabilityOf(t, "opaqueReferenceValue", fake))
+	assert.Zero(t, fake.sharedConfigCalls)
+	assert.Equal(t, 1, fake.detailsCalls)
 }

@@ -97,7 +97,7 @@ func TestVerify_ValidIdentityToken(t *testing.T) {
 	assert.Equal(t, []TokenType{TokenTypeIdentity}, cmd.Result().Types)
 	assert.Equal(t, TokenFormatJWT, cmd.Result().Format)
 	assert.Equal(t, 1, fake.artifactoryVersionCalls)
-	assert.Zero(t, fake.detailsCalls)
+	assert.Equal(t, 1, fake.detailsCalls)
 }
 
 func TestVerify_InvalidHeader_NoNetworkCalls(t *testing.T) {
@@ -287,11 +287,13 @@ func TestVerify_RefreshableProfile_NeverRefreshes(t *testing.T) {
 			start := time.Now()
 			require.NoError(t, NewAccessTokenVerifyCommand().SetServerDetails(profile).SetToken(token).Run())
 			assert.Less(t, time.Since(start), 5*time.Second)
-			wantPath := "/artifactory/api/system/version"
+			want := []string{"/artifactory/api/system/version Bearer " + token}
 			if !strings.Contains(token, ".") {
-				wantPath = "/access/api/v1/tokens/me"
+				want = []string{"/access/api/v1/tokens/me Bearer " + token}
+			} else if name != "no exp" {
+				want = append(want, "/access/api/v1/tokens/me Bearer "+token)
 			}
-			assert.Equal(t, []string{wantPath + " Bearer " + token}, serverCalls)
+			assert.Equal(t, want, serverCalls)
 
 			saved, err := config.GetSpecificConfig("login", true, false)
 			require.NoError(t, err)
@@ -442,7 +444,7 @@ func TestVerify_ServerChecks(t *testing.T) {
 		wantStatus    VerifyStatus
 		wantCalls     [2]int
 	}{
-		{name: "JWT accepted by system/version", versionStatus: 200, detailsStatus: 401, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 0}},
+		{name: "JWT accepted by system/version", versionStatus: 200, detailsStatus: 401, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
 		{name: "JWT accepted only by tokens/me", versionStatus: 401, detailsStatus: 200, wantStatus: VerifyStatusValid, wantCalls: [2]int{1, 1}},
 		{name: "JWT revoked", versionStatus: 401, detailsStatus: 401, wantStatus: VerifyStatusInvalid, wantCalls: [2]int{1, 1},
 			wantErr: "token revoked: status 401 from " + details + ": " + message},

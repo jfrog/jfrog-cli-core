@@ -44,8 +44,6 @@ func newOwnTokenDetails(details *services.TokenDetails, err error) ownTokenDetai
 	return outcome
 }
 
-// Access answers an unknown token with a "Not Found" detail. Any other 404 (e.g. from a gateway without the route)
-// doesn't show that the token isn't stored.
 func isTokenNotFound(body []byte) bool {
 	var response struct {
 		Errors []struct {
@@ -67,8 +65,26 @@ func usableTokenDetails(details *services.TokenDetails) bool {
 	return details != nil && details.TokenId != "" && details.IssuedAt != nil && *details.IssuedAt > 0 && details.Refreshable != nil
 }
 
+// The first rule that decides wins:
+//  1. A token that never expires, or is refreshable, is revocable. The threshold isn't needed.
+//  2. Without the server's revocable expiry threshold (config/shared), the answer is unknown.
+//  3. A token marked revocable in its ext is revocable.
+//  4. Threshold 0 makes every token revocable, and a positive one every token whose lifespan is at least as long.
+//     A negative threshold makes no expiring token revocable.
+//  5. Otherwise the token is non-revocable, unless something that could make it revocable couldn't be checked: its
+//     lifespan, its mark, whether it's refreshable, or, for a reference token, its ext, which tokens/me doesn't return.
+//
+// A tokens/me 404 whose detail is "Not Found" means the token isn't stored, so it can't be refreshable. Any other 404
+// (e.g. from a gateway without the route) leaves that unknown.
 func (c *AccessTokenVerifyCommand) revocability() Revocability {
 	if c.neverExpires() {
+		return Revocable
+	}
+	if !c.tokenDetails.fetched {
+		c.tokenDetails = newOwnTokenDetails(c.client.GetOwnTokenDetails())
+	}
+	refreshable, refreshableKnown := c.refreshable()
+	if refreshableKnown && refreshable {
 		return Revocable
 	}
 	config, err := c.client.GetSharedConfig()
@@ -80,20 +96,11 @@ func (c *AccessTokenVerifyCommand) revocability() Revocability {
 	if mark == marked {
 		return Revocable
 	}
-	if refreshable, known := c.refreshable(); known && refreshable {
-		return Revocable
-	}
 	lifespan, lifespanKnown := c.lifespan()
 	if threshold == 0 || threshold > 0 && lifespanKnown && lifespan >= threshold {
 		return Revocable
 	}
-	if !c.tokenDetails.fetched {
-		c.tokenDetails = newOwnTokenDetails(c.client.GetOwnTokenDetails())
-	}
-	refreshable, refreshableKnown := c.refreshable()
 	switch {
-	case refreshableKnown && refreshable:
-		return Revocable
 	case threshold > 0 && !lifespanKnown, mark == cantCheckMark, !refreshableKnown, c.result.Format == TokenFormatReference:
 		return RevocabilityUnknown
 	default:

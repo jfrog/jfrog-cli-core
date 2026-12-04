@@ -2,6 +2,7 @@ package transferfiles
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/jfrog/gofrog/parallel"
 	"github.com/jfrog/jfrog-cli-core/v2/artifactory/commands/transferfiles/state"
@@ -13,6 +14,13 @@ import (
 const (
 	totalNumberPollingGoRoutines = 1
 	tasksMaxCapacity             = 5000000
+)
+
+// Capacities of the two producer-consumer queues. They default to tasksMaxCapacity and are variables only so that
+// tests can shrink a queue and saturate it. They are not configurable by users.
+var (
+	builderQueueCapacity  uint = tasksMaxCapacity
+	uploaderQueueCapacity uint = tasksMaxCapacity
 )
 
 type transferManager struct {
@@ -184,16 +192,19 @@ func (ptm *PollingTasksManager) stop() {
 }
 
 func newProducerConsumerWrapper() producerConsumerWrapper {
-	chunkUploaderProducerConsumer := parallel.NewRunner(GetChunkUploaderThreads(), tasksMaxCapacity, false)
-	chunkBuilderProducerConsumer := parallel.NewRunner(GetChunkBuilderThreads(), tasksMaxCapacity, false)
+	chunkUploaderProducerConsumer := parallel.NewRunner(GetChunkUploaderThreads(), uploaderQueueCapacity, false)
+	chunkBuilderProducerConsumer := parallel.NewRunner(GetChunkBuilderThreads(), builderQueueCapacity, false)
 	chunkUploaderProducerConsumer.SetFinishedNotification(true)
 	chunkBuilderProducerConsumer.SetFinishedNotification(true)
 	errorsQueue := clientUtils.NewErrorsQueue(1)
+	stopped := &atomic.Bool{}
 
 	return producerConsumerWrapper{
-		chunkUploaderProducerConsumer: chunkUploaderProducerConsumer,
-		chunkBuilderProducerConsumer:  chunkBuilderProducerConsumer,
+		chunkUploaderProducerConsumer: &stopAwareRunner{Runner: chunkUploaderProducerConsumer, stopped: stopped},
+		chunkBuilderProducerConsumer:  &stopAwareRunner{Runner: chunkBuilderProducerConsumer, stopped: stopped},
+		stopped:                       stopped,
 		errorsQueue:                   errorsQueue,
+		folderQueue:                   newFolderQueueLimiter(builderQueueCapacity),
 	}
 }
 

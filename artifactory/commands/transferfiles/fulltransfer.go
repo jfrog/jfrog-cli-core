@@ -1,6 +1,7 @@
 package transferfiles
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/utils/reposnapshot"
 	servicesUtils "github.com/jfrog/jfrog-client-go/artifactory/services/utils"
 	clientUtils "github.com/jfrog/jfrog-client-go/utils"
+	"github.com/jfrog/jfrog-client-go/utils/errorutils"
 	"github.com/jfrog/jfrog-client-go/utils/io/fileutils"
 	"github.com/jfrog/jfrog-client-go/utils/log"
 )
@@ -110,21 +112,7 @@ func (m *fullTransferPhase) run() error {
 // runWithFolderTraversal uses the traditional folder-by-folder traversal approach.
 // This is the default behavior when no include patterns are specified.
 func (m *fullTransferPhase) runWithFolderTraversal() error {
-	action := func(pcWrapper *producerConsumerWrapper, delayHelper delayUploadHelper, errorsChannelMng *ErrorsChannelMng) error {
-		if ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng) {
-			return nil
-		}
-
-		// Get the directory's node from the snapshot manager, and use information from previous transfer attempts if such exists.
-		node, done, err := m.getAndHandleDirectoryNode(".")
-		if err != nil || done {
-			return err
-		}
-
-		folderHandler := m.createFolderFullTransferHandlerFunc(node, pcWrapper, delayHelper, errorsChannelMng)
-		_, err = pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(folderHandler(folderParams{relativePath: "."}), pcWrapper.errorsQueue.AddError)
-		return err
-	}
+	action := m.folderTraversalAction
 	delayAction := func(phase phaseBase, addedDelayFiles []string) error {
 		// Disable repo transfer snapshot as it is not used for delayed files.
 		if err := m.stateManager.SaveStateAndSnapshots(); err != nil {
@@ -134,6 +122,48 @@ func (m *fullTransferPhase) runWithFolderTraversal() error {
 		return consumeDelayFilesIfNoErrors(phase, addedDelayFiles)
 	}
 	return m.transferManager.doTransferWithProducerConsumer(action, delayAction)
+}
+
+// StopGracefully stops the phase when the transfer is interrupted: the progress bar shows it, and the tasks that are
+// still queued return at once. The runners are not cancelled, they empty and finish by themselves, see stopAwareRunner.
+// Phases 2 and 3 keep the stop of phaseBase.
+func (m *fullTransferPhase) StopGracefully() {
+	if m.progressBar != nil {
+		m.progressBar.StopGracefully()
+	}
+	if m.pcDetails != nil {
+		m.pcDetails.skipQueuedTasks()
+	}
+}
+
+// folderTraversalAction starts the folder walk by enqueueing the repository root as the first chunk-builder task.
+func (m *fullTransferPhase) folderTraversalAction(pcWrapper *producerConsumerWrapper, delayHelper delayUploadHelper, errorsChannelMng *ErrorsChannelMng) error {
+	if ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng) {
+		return nil
+	}
+
+	// Get the directory's node from the snapshot manager, and use information from previous transfer attempts if such exists.
+	node, done, err := m.getAndHandleDirectoryNode(".")
+	if err != nil || done {
+		return err
+	}
+
+	// The root is a queued folder like any other, so it takes one of the queue's places until it starts running.
+	folderHandler := m.createFolderFullTransferHandlerFunc(node, pcWrapper, delayHelper, errorsChannelMng)
+	if !pcWrapper.folderQueue.tryReserve() {
+		// Cannot happen: nothing else was queued yet, and the limit is at least one.
+		return errorutils.CheckErrorf("no room in the chunk-builder queue for the root folder of repository '%s'", m.repoKey)
+	}
+	_, err = pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(
+		releaseFolderQueueReservationOnStart(pcWrapper, folderHandler(folderParams{relativePath: "."})), pcWrapper.errorsQueue.AddError)
+	if err != nil {
+		pcWrapper.folderQueue.release()
+	}
+	if errors.Is(err, errRunnerStopped) {
+		// Stopped before the walk started.
+		return nil
+	}
+	return err
 }
 
 // runWithAqlPatternFiltering uses a direct AQL query to fetch all files matching the include patterns.
@@ -245,6 +275,15 @@ func (m *fullTransferPhase) createFolderFullTransferHandlerFunc(node *reposnapsh
 	}
 }
 
+// releaseFolderQueueReservationOnStart wraps a queued folder task, so that its place in the chunk-builder queue is
+// given back as soon as the task leaves the queue and starts running.
+func releaseFolderQueueReservationOnStart(pcWrapper *producerConsumerWrapper, task parallel.TaskFunc) parallel.TaskFunc {
+	return func(threadId int) error {
+		pcWrapper.folderQueue.release()
+		return task(threadId)
+	}
+}
+
 func (m *fullTransferPhase) transferFolder(node *reposnapshot.Node, params folderParams, logMsgPrefix string, pcWrapper *producerConsumerWrapper,
 	delayHelper delayUploadHelper, errorsChannelMng *ErrorsChannelMng) (err error) {
 	log.Debug(logMsgPrefix+"Handling folder:", path.Join(m.repoKey, params.relativePath))
@@ -257,8 +296,14 @@ func (m *fullTransferPhase) transferFolder(node *reposnapshot.Node, params folde
 		return
 	}
 
-	err = m.searchAndHandleFolderContents(params, pcWrapper, delayHelper, errorsChannelMng, node)
+	listed, err := m.searchAndHandleFolderContents(params, logMsgPrefix, pcWrapper, delayHelper, errorsChannelMng, node)
 	if err != nil {
+		return
+	}
+	if !listed {
+		// A stop cut the listing short. The folder stays 'exploring' so that a resumed run explores it again. Marking it
+		// would let the files already handed over complete it, with the rest of its children never registered.
+		log.Debug(logMsgPrefix+"Stopped before exploring all of folder:", path.Join(m.repoKey, params.relativePath))
 		return
 	}
 
@@ -271,16 +316,17 @@ func (m *fullTransferPhase) transferFolder(node *reposnapshot.Node, params folde
 	return
 }
 
-func (m *fullTransferPhase) searchAndHandleFolderContents(params folderParams, pcWrapper *producerConsumerWrapper,
+// Returns listed=false if the transfer was stopped before all the folder's contents were found and handled.
+func (m *fullTransferPhase) searchAndHandleFolderContents(params folderParams, logMsgPrefix string, pcWrapper *producerConsumerWrapper,
 	delayHelper delayUploadHelper, errorsChannelMng *ErrorsChannelMng,
-	node *reposnapshot.Node) (err error) {
+	node *reposnapshot.Node) (listed bool, err error) {
 	var result []servicesUtils.ResultItem
 	var lastPage bool
 	paginationI := 0
 	for !lastPage && !ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng) {
 		result, lastPage, err = m.getDirectoryContentAql(params.relativePath, paginationI)
 		if err != nil {
-			return
+			return false, err
 		}
 
 		// Transfer folders with properties or empty folders once per directory scan.
@@ -289,7 +335,7 @@ func (m *fullTransferPhase) searchAndHandleFolderContents(params folderParams, p
 			var shouldStop bool
 			shouldStop, err = m.transferFolderCandidateIfNeeded(folder, delayHelper, errorsChannelMng, pcWrapper)
 			if err != nil || shouldStop {
-				return err
+				return false, err
 			}
 		}
 
@@ -298,30 +344,36 @@ func (m *fullTransferPhase) searchAndHandleFolderContents(params folderParams, p
 			if params.relativePath == "." {
 				m.warnIfRepoAppearsBlackedOut("the repository root folder listing")
 			}
-			return
+			return true, nil
 		}
 
 		for _, item := range result {
 			if ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng) {
-				return
+				return false, nil
 			}
 			if item.Name == "." {
 				continue
 			}
 			switch item.Type {
 			case "folder":
-				err = m.handleFoundChildFolder(params, pcWrapper, delayHelper, errorsChannelMng, item)
+				err = m.handleFoundChildFolder(params, logMsgPrefix, pcWrapper, delayHelper, errorsChannelMng, item)
 			case "file":
 				err = m.handleFoundFile(pcWrapper, delayHelper, errorsChannelMng, node, item)
 			}
+			if errors.Is(err, errRunnerStopped) {
+				// The runner refused the item: the phase was stopped, and the item was not handed over.
+				return false, nil
+			}
 			if err != nil {
-				return
+				return false, err
 			}
 		}
 
 		paginationI++
 	}
-	return
+	// The loop ends after the last page, or when the transfer is stopped. A stop can also land while the last item is being
+	// handled (the delay functions check it before an item is handed over, and drop the item), so it is checked again here.
+	return lastPage && !ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng), nil
 }
 
 func (m *fullTransferPhase) transferFolderCandidateIfNeeded(folder api.FileRepresentation, delayHelper delayUploadHelper,
@@ -333,7 +385,11 @@ func (m *fullTransferPhase) transferFolderCandidateIfNeeded(folder api.FileRepre
 	return transferFiles([]api.FileRepresentation{folder}, m.phaseBase, delayHelper, errorsChannelMng, pcWrapper)
 }
 
-func (m *fullTransferPhase) handleFoundChildFolder(params folderParams, pcWrapper *producerConsumerWrapper,
+// Handles a folder found while exploring its parent: it is added to the chunk-builder queue to be explored by any builder thread.
+// The queue is bounded, and builder threads are its only consumers, so a builder thread must never wait for room in it.
+// If the queue has no room left, the folder is explored right away by the current thread instead (depth-first).
+// The recursion depth is bounded by the depth of the repository tree, and the memory held by the queue stays bounded.
+func (m *fullTransferPhase) handleFoundChildFolder(params folderParams, logMsgPrefix string, pcWrapper *producerConsumerWrapper,
 	delayHelper delayUploadHelper, errorsChannelMng *ErrorsChannelMng,
 	item servicesUtils.ResultItem) (err error) {
 	newRelativePath := getFolderRelativePath(item.Name, params.relativePath)
@@ -344,9 +400,25 @@ func (m *fullTransferPhase) handleFoundChildFolder(params folderParams, pcWrappe
 		return err
 	}
 
-	folderHandler := m.createFolderFullTransferHandlerFunc(node, pcWrapper, delayHelper, errorsChannelMng)
-	_, err = pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(folderHandler(folderParams{relativePath: newRelativePath}), pcWrapper.errorsQueue.AddError)
-	return
+	childParams := folderParams{relativePath: newRelativePath}
+	if pcWrapper.folderQueue.tryReserve() {
+		folderHandler := m.createFolderFullTransferHandlerFunc(node, pcWrapper, delayHelper, errorsChannelMng)
+		_, err = pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(
+			releaseFolderQueueReservationOnStart(pcWrapper, folderHandler(childParams)), pcWrapper.errorsQueue.AddError)
+		if err != nil {
+			pcWrapper.folderQueue.release()
+		}
+		return err
+	}
+
+	// No room in the queue.
+	pcWrapper.folderQueue.logFallbackOnce(m.repoKey)
+	if inlineErr := m.transferFolder(node, childParams, logMsgPrefix, pcWrapper, delayHelper, errorsChannelMng); inlineErr != nil {
+		// Report the error like the queue does for a queued folder, and carry on with the siblings. Returning it would
+		// stop the parent from handling its remaining children.
+		pcWrapper.errorsQueue.AddError(inlineErr)
+	}
+	return nil
 }
 
 // Note: Pattern filtering is handled at AQL level when --include-files is provided.

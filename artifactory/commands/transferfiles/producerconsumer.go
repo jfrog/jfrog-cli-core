@@ -41,7 +41,7 @@ type folderQueueLimiter struct {
 
 func newFolderQueueLimiter(limit uint) *folderQueueLimiter {
 	// A runner's queue holds at least one task.
-	return &folderQueueLimiter{limit: max(int64(limit), 1)}
+	return &folderQueueLimiter{limit: max(int64(limit), 1)} // #nosec G115 -- queue capacity is far below MaxInt64
 }
 
 // tryReserve reserves a place in the queue for one folder task. If it returns true, the caller must either add the task

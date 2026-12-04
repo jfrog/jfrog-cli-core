@@ -66,7 +66,7 @@ func TestStopAwareRunnerStopWithBlockedProducerAndLiveConsumers(t *testing.T) {
 	runner, stopped := newStopAwareRunnerForTest(2, 1)
 	release := make(chan struct{})
 	var ran atomic.Int64
-	slowTask := func(int) error {
+	slowTask := func(int) error { //nolint:unparam // the signature is fixed by the runner
 		<-release
 		ran.Add(1)
 		return nil
@@ -84,8 +84,8 @@ func TestStopAwareRunnerStopWithBlockedProducerAndLiveConsumers(t *testing.T) {
 		blockedAdd <- err
 	}()
 	select {
-	case <-blockedAdd:
-		require.Fail(t, "the producer was not blocked on the full queue")
+	case addErr := <-blockedAdd:
+		require.Failf(t, "the producer was not blocked on the full queue", "add returned: %v", addErr)
 	case <-time.After(200 * time.Millisecond):
 	}
 

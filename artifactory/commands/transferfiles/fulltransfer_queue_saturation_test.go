@@ -334,12 +334,12 @@ func startWalkWithOptions(t *testing.T, stateManager *state.TransferStateManager
 	return run
 }
 
-// wait returns false if the walk did not finish within the timeout.
-func (run *walkRun) wait(timeout time.Duration) (walkOutcome, bool) {
+// wait returns false if the walk did not finish within saturationWalkTimeout.
+func (run *walkRun) wait() (walkOutcome, bool) {
 	select {
 	case outcome := <-run.done:
 		return outcome, true
-	case <-time.After(timeout):
+	case <-time.After(saturationWalkTimeout):
 		return walkOutcome{}, false
 	}
 }
@@ -423,7 +423,7 @@ func TestFolderWalkSaturatedBuilderQueueCompletes(t *testing.T) {
 	executor := newRecordingExecutor()
 
 	run := startWalk(t, stateManager, srv, executor)
-	outcome, finished := run.wait(saturationWalkTimeout)
+	outcome, finished := run.wait()
 	require.True(t, finished, "folder walk deadlocked: visited %d of %d folders", len(srv.visitedPaths()), len(tree.folders)+1)
 	assert.NoError(t, outcome.actionErr)
 	assert.NoError(t, outcome.executionErr)
@@ -442,7 +442,7 @@ func TestFolderWalkSingleBuilderThreadAndCapacityOneCompletes(t *testing.T) {
 	executor := newRecordingExecutor()
 
 	run := startWalk(t, stateManager, srv, executor)
-	outcome, finished := run.wait(saturationWalkTimeout)
+	outcome, finished := run.wait()
 	require.True(t, finished, "folder walk deadlocked: visited %d of %d folders", len(srv.visitedPaths()), len(tree.folders)+1)
 	assert.NoError(t, outcome.actionErr)
 	assert.NoError(t, outcome.executionErr)
@@ -463,7 +463,7 @@ func TestFolderWalkBelowSaturationDoesNotEngageFallback(t *testing.T) {
 	executor := newRecordingExecutor()
 
 	run := startWalk(t, stateManager, srv, executor)
-	outcome, finished := run.wait(saturationWalkTimeout)
+	outcome, finished := run.wait()
 	require.True(t, finished)
 	assert.NoError(t, outcome.executionErr)
 	assertAllFoldersVisitedOnce(t, tree, srv)
@@ -492,7 +492,7 @@ func TestFolderWalkSaturatedTransfersEverythingExactlyOnce(t *testing.T) {
 			executor := newRecordingExecutor()
 
 			run := startWalk(t, stateManager, srv, executor)
-			outcome, finished := run.wait(saturationWalkTimeout)
+			outcome, finished := run.wait()
 			require.True(t, finished, "folder walk deadlocked: visited %d of %d folders", len(srv.visitedPaths()), len(tree.folders)+1)
 			assert.NoError(t, outcome.actionErr)
 			assert.NoError(t, outcome.executionErr)
@@ -522,7 +522,7 @@ func TestFolderWalkSaturatedDelayedArtifactsSameAsQueued(t *testing.T) {
 			shouldDelayFunctions:       []shouldDelayUpload{func(name string) bool { return name == "x" || name == "z" }},
 		}
 		run := startWalkWithOptions(t, stateManager, srv, executor, options)
-		_, finished := run.wait(saturationWalkTimeout)
+		_, finished := run.wait()
 		require.True(t, finished, "folder walk deadlocked")
 		assertAllFoldersVisitedOnce(t, tree, srv)
 		assertFolderQueueDrained(t, run)
@@ -559,7 +559,7 @@ func TestFolderWalkSaturatedResumeVisitsOnlyUnfinishedFolders(t *testing.T) {
 	const unfinished = "a2"
 	srv.setFailPath(unfinished)
 	firstRun := startWalk(t, stateManager, srv, newRecordingExecutor())
-	outcome, finished := firstRun.wait(saturationWalkTimeout)
+	outcome, finished := firstRun.wait()
 	require.True(t, finished, "first run deadlocked")
 	require.Error(t, outcome.executionErr)
 	require.NoError(t, stateManager.SaveStateAndSnapshots())
@@ -571,7 +571,7 @@ func TestFolderWalkSaturatedResumeVisitsOnlyUnfinishedFolders(t *testing.T) {
 	require.True(t, stateManager.WasSnapshotLoaded(), "the snapshot of the first run should be loaded")
 	executor := newRecordingExecutor()
 	secondRun := startWalk(t, stateManager, srv, executor)
-	outcome, finished = secondRun.wait(saturationWalkTimeout)
+	outcome, finished = secondRun.wait()
 	require.True(t, finished, "second run deadlocked")
 	assert.NoError(t, outcome.executionErr)
 
@@ -597,7 +597,7 @@ func TestFolderWalkSaturatedFolderErrorReportedAndSiblingsVisited(t *testing.T) 
 	stateManager := initSaturationState(t)
 
 	run := startWalk(t, stateManager, srv, newRecordingExecutor())
-	outcome, finished := run.wait(saturationWalkTimeout)
+	outcome, finished := run.wait()
 	require.True(t, finished, "folder walk deadlocked")
 	assert.NoError(t, outcome.actionErr)
 	require.Error(t, outcome.executionErr, "the failing folder's error should come back through the errors queue")
@@ -609,11 +609,12 @@ func TestFolderWalkSaturatedFolderErrorReportedAndSiblingsVisited(t *testing.T) 
 		skippedAsDescendants[folder] = true
 	}
 	for _, folder := range append([]string{"."}, tree.folders...) {
-		if folder == failing {
+		switch {
+		case folder == failing:
 			assert.Equal(t, 1, visits[folder], "the failing folder is queried once")
-		} else if skippedAsDescendants[folder] {
+		case skippedAsDescendants[folder]:
 			assert.Zero(t, visits[folder], "folder '%s' is below the failing folder and cannot be reached", folder)
-		} else {
+		default:
 			assert.Equal(t, 1, visits[folder], "folder '%s' is not below the failing folder and should still be visited", folder)
 		}
 	}
@@ -637,7 +638,7 @@ func TestFolderWalkStopGracefullyWhileBuilderQueueSaturated(t *testing.T) {
 	waitForCondition(2*time.Second, func() bool { return srv.total.Load() >= 20 })
 	run.stop()
 
-	_, finished := run.wait(saturationWalkTimeout)
+	_, finished := run.wait()
 	require.True(t, finished, "the stopped walk did not return")
 	assert.Less(t, len(srv.visitedPaths()), len(tree.folders)+1, "the walk should have been stopped before visiting all folders")
 
@@ -651,7 +652,7 @@ func TestFolderWalkStopGracefullyWhileBuilderQueueSaturated(t *testing.T) {
 	require.True(t, stateManager.WasSnapshotLoaded())
 	resumedExecutor := newRecordingExecutor()
 	resumed := startWalk(t, stateManager, srv, resumedExecutor)
-	outcome, finished := resumed.wait(saturationWalkTimeout)
+	outcome, finished := resumed.wait()
 	require.True(t, finished, "the resumed run deadlocked")
 	assert.NoError(t, outcome.executionErr)
 	assertRootCompleted(t, stateManager)
@@ -677,7 +678,7 @@ func TestFolderWalkStopGracefullyWhileBuilderBlockedOnFullUploaderQueue(t *testi
 		"no builder thread blocked on the full uploader queue")
 	run.stop()
 
-	_, finished := run.wait(saturationWalkTimeout)
+	_, finished := run.wait()
 	require.True(t, finished, "the stopped walk did not return")
 	require.NoError(t, stateManager.SaveStateAndSnapshots())
 }
@@ -694,7 +695,7 @@ func TestFolderWalkSaturationFallbackLoggedOnce(t *testing.T) {
 	stateManager := initSaturationState(t)
 
 	run := startWalk(t, stateManager, srv, newRecordingExecutor())
-	_, finished := run.wait(saturationWalkTimeout)
+	_, finished := run.wait()
 	require.True(t, finished, "folder walk deadlocked")
 
 	output := buffer.String() + stderrBuffer.String()

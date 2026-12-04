@@ -32,7 +32,7 @@ func retainedHeap() int64 {
 	runtime.GC()
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
-	return int64(stats.HeapAlloc)
+	return int64(stats.HeapAlloc) // #nosec G115 -- heap size is far below MaxInt64
 }
 
 // Earlier tests leave runners behind: gofrog's Run() starts a goroutine that sleeps for 10 seconds and holds on to its

@@ -39,6 +39,9 @@ const (
 )
 
 var AqlPaginationLimit = DefaultAqlPaginationLimit
+
+// How often the polling go routine of a phase checks the settings and stop files. A variable only so that tests can shorten it.
+var threadsUpdatePollInterval = waitTimeBetweenThreadsUpdateSeconds * time.Second
 var curChunkBuilderThreads int
 var curChunkUploaderThreads int
 
@@ -246,6 +249,10 @@ func transferFiles(files []api.FileRepresentation, base phaseBase, delayHelper d
 			continue
 		}
 		_, err = pcWrapper.chunkUploaderProducerConsumer.AddTaskWithError(transferFileHandler(&base, file, errorsChannelMng), pcWrapper.errorsQueue.AddError)
+		if errors.Is(err, errRunnerStopped) {
+			// The phase was stopped gracefully: not an error, the files that were not handed over are transferred by a resumed run.
+			return true, nil
+		}
 		if err != nil {
 			return
 		}
@@ -261,7 +268,7 @@ func transferFiles(files []api.FileRepresentation, base phaseBase, delayHelper d
 func periodicallyUpdateThreadsAndStopStatus(pcWrapper *producerConsumerWrapper, doneChan chan bool, buildInfoRepo bool, stateManager *state.TransferStateManager, stopSignal chan os.Signal) {
 	log.Debug("Initializing polling on the settings and stop files...")
 	for {
-		time.Sleep(waitTimeBetweenThreadsUpdateSeconds * time.Second)
+		time.Sleep(threadsUpdatePollInterval)
 		if err := interruptIfRequested(stopSignal); err != nil {
 			log.Error(err)
 		}

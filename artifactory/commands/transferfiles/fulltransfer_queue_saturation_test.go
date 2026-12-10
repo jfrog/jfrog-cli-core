@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jfrog/gofrog/parallel"
 	"github.com/jfrog/jfrog-cli-core/v2/artifactory/commands/transferfiles/api"
 	"github.com/jfrog/jfrog-cli-core/v2/artifactory/commands/transferfiles/state"
 	commonTests "github.com/jfrog/jfrog-cli-core/v2/common/tests"
@@ -158,7 +159,8 @@ func newAqlTreeServer(t *testing.T, tree *aqlTree) *aqlTreeServer {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		resp, _ := json.Marshal(servicesUtils.AqlSearchResult{Results: srv.tree.children[rel]})
+		resp, err := json.Marshal(servicesUtils.AqlSearchResult{Results: srv.tree.children[rel]})
+		assert.NoError(t, err)
 		_, _ = w.Write(resp)
 	})
 	t.Cleanup(testServer.Close)
@@ -261,9 +263,10 @@ func setQueueCapacities(t *testing.T, builderCapacity, uploaderCapacity uint) {
 }
 
 func setThreads(t *testing.T, builderThreads, uploaderThreads int) {
-	prevBuilder, prevUploader := curChunkBuilderThreads, curChunkUploaderThreads
-	curChunkBuilderThreads, curChunkUploaderThreads = builderThreads, uploaderThreads
-	t.Cleanup(func() { curChunkBuilderThreads, curChunkUploaderThreads = prevBuilder, prevUploader })
+	prevBuilder, prevUploader := curChunkBuilderThreads, GetChunkUploaderThreads()
+	curChunkBuilderThreads = builderThreads
+	setChunkUploaderThreads(uploaderThreads)
+	t.Cleanup(func() { curChunkBuilderThreads = prevBuilder; setChunkUploaderThreads(prevUploader) })
 }
 
 func initSaturationState(t *testing.T) *state.TransferStateManager {
@@ -292,6 +295,8 @@ type walkOptions struct {
 	shouldDelayFunctions []shouldDelayUpload
 	// Receives the files that were delayed. Defaults to an empty manager that is never written to.
 	delayedArtifactsChannelMng *DelayedArtifactsChannelMng
+	// If set, wraps the uploader runner after the producer-consumer wrapper was built.
+	wrapUploader func(parallel.Runner) parallel.Runner
 }
 
 func startWalk(t *testing.T, stateManager *state.TransferStateManager, srv *aqlTreeServer, executor fileTransferExecutor) *walkRun {
@@ -313,6 +318,9 @@ func startWalkWithOptions(t *testing.T, stateManager *state.TransferStateManager
 		locallyGeneratedFilter: &locallyGeneratedFilter{enabled: false},
 		startTime:              time.Now(),
 	}}
+	if options.wrapUploader != nil {
+		pcWrapper.chunkUploaderProducerConsumer = options.wrapUploader(pcWrapper.chunkUploaderProducerConsumer)
+	}
 	run := &walkRun{phase: phase, pc: &pcWrapper, cancel: cancel, done: make(chan walkOutcome, 1)}
 
 	delayedArtifactsChannelMng := options.delayedArtifactsChannelMng
@@ -349,6 +357,12 @@ func (run *walkRun) wait() (walkOutcome, bool) {
 func (run *walkRun) stop() {
 	run.cancel()
 	run.phase.StopGracefully()
+}
+
+// goroutineWithFrame reports whether a goroutine whose stack contains 'frame' exists.
+func goroutineWithFrame(frame string) bool {
+	buf := make([]byte, 1<<20)
+	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), frame)
 }
 
 // goroutineBlockedOnChannelSend reports whether a goroutine whose stack contains 'frame' is blocked sending on a channel.
@@ -660,7 +674,8 @@ func TestFolderWalkStopGracefullyWhileBuilderQueueSaturated(t *testing.T) {
 }
 
 func TestFolderWalkStopGracefullyWhileBuilderBlockedOnFullUploaderQueue(t *testing.T) {
-	// One uploader thread, stuck in a transfer, and an uploader queue of 1: the builder blocks handing over files.
+	// One uploader thread, stuck in a transfer, and an uploader queue of 1: the builder waits for room to hand over files.
+	// Since JFMIG-159 it waits in the upload limiter (limit clamped to the capacity), and never blocks on the channel send.
 	setQueueCapacities(t, 5, 1)
 	setThreads(t, 2, 1)
 	tree := newAqlTree()
@@ -674,9 +689,10 @@ func TestFolderWalkStopGracefullyWhileBuilderBlockedOnFullUploaderQueue(t *testi
 
 	run := startWalk(t, stateManager, srv, executor)
 	require.True(t, waitForCondition(5*time.Second, func() bool { return executor.started.Load() >= 1 }), "the uploader never started a transfer")
-	// Wait until a builder thread is blocked handing a file over to the full uploader queue.
-	require.True(t, waitForCondition(5*time.Second, func() bool { return goroutineBlockedOnChannelSend("handleFoundFile") }),
-		"no builder thread blocked on the full uploader queue")
+	// Wait until a builder thread is waiting for room to hand a file over to the full uploader queue.
+	require.True(t, waitForCondition(5*time.Second, func() bool { return goroutineWithFrame("(*uploadQueueLimiter).reserve") }),
+		"no builder thread waiting on the full uploader queue")
+	assert.False(t, goroutineBlockedOnChannelSend("handleFoundFile"), "the reservation should keep the hand-over from ever blocking on the channel")
 	run.stop()
 
 	_, finished := run.wait()

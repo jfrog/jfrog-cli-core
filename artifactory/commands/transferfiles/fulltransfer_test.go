@@ -53,7 +53,8 @@ func TestFolderTraversal_schedulesFileTransfer(t *testing.T) {
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI == "/api/search/aql" {
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	}))
@@ -107,7 +108,8 @@ func TestGetPatternMatchingFilesWithResults(t *testing.T) {
 	testServer, serverDetails, _ := commonTests.CreateRtRestsMockServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI == "/api/search/aql" {
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})
@@ -147,7 +149,8 @@ func TestRunWithAqlPatternFiltering(t *testing.T) {
 	testServer, serverDetails, _ := commonTests.CreateRtRestsMockServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI == "/api/search/aql" {
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})
@@ -232,7 +235,8 @@ func TestRunWithAqlPatternFilteringPagination(t *testing.T) {
 					{Repo: "test-repo", Path: "org/company", Name: "lastfile.jar", Size: 100, Type: "file"},
 				}}
 			}
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})

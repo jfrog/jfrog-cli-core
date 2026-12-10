@@ -1,6 +1,7 @@
 package reposnapshot
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -98,4 +99,29 @@ func decrementFilesCount(t *testing.T, nodes ...*Node) {
 	for _, node := range nodes {
 		assert.NoError(t, node.DecrementFilesCount())
 	}
+}
+
+// CheckCompleted of a parent reads the status and the totals of its children, which a builder thread may be changing at the
+// same time (adding the files of a folder it still explores). Run with -race: the reads must be covered by the child's lock.
+func TestCheckCompletedWhileChildIsBeingFilled(t *testing.T) {
+	parent := CreateNewNode("parent", nil)
+	child := CreateNewNode("child", parent)
+	parent.children = append(parent.children, child)
+	assert.NoError(t, parent.MarkDoneExploring())
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			assert.NoError(t, child.IncrementFilesCount(1))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			assert.NoError(t, parent.CheckCompleted())
+		}
+	}()
+	wg.Wait()
 }

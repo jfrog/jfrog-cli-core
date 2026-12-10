@@ -745,25 +745,27 @@ func (tdc *TransferFilesCommand) getAllLocalRepos(serverDetails *config.ServerDe
 
 func (tdc *TransferFilesCommand) initCurThreads(buildInfoRepo bool) error {
 	// Use default threads if settings file doesn't exist or an error occurred.
-	curChunkUploaderThreads = utils.DefaultThreads
+	setChunkUploaderThreads(utils.DefaultThreads)
 	curChunkBuilderThreads = utils.DefaultThreads
 	settings, err := utils.LoadTransferSettings()
 	if err != nil {
 		return err
 	}
 	if settings != nil {
-		curChunkBuilderThreads, curChunkUploaderThreads = settings.CalcNumberOfThreads(buildInfoRepo)
-		if buildInfoRepo && curChunkUploaderThreads < settings.ThreadsNumber {
+		var uploaderThreads int
+		curChunkBuilderThreads, uploaderThreads = settings.CalcNumberOfThreads(buildInfoRepo)
+		setChunkUploaderThreads(uploaderThreads)
+		if buildInfoRepo && uploaderThreads < settings.ThreadsNumber {
 			log.Info("Build info transferring - using reduced number of threads")
 		}
 	}
 	if tdc.stateManager != nil {
-		if err = tdc.stateManager.SetWorkingThreads(curChunkUploaderThreads); err != nil {
+		if err = tdc.stateManager.SetWorkingThreads(GetChunkUploaderThreads()); err != nil {
 			return err
 		}
 	}
 
-	log.Info("Running with maximum", strconv.Itoa(curChunkUploaderThreads), "working threads...")
+	log.Info("Running with maximum", strconv.Itoa(GetChunkUploaderThreads()), "working threads...")
 	return nil
 }
 

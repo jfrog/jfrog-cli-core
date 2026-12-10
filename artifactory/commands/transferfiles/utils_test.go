@@ -421,7 +421,7 @@ func TestUpdateThreads(t *testing.T) {
 
 			assert.NoError(t, updateThreadsWithState(nil, testCase.buildInfo, nil))
 			assert.Equal(t, testCase.expectedChunkBuilderThreads, curChunkBuilderThreads)
-			assert.Equal(t, testCase.expectedChunkUploaderThreads, curChunkUploaderThreads)
+			assert.Equal(t, testCase.expectedChunkUploaderThreads, GetChunkUploaderThreads())
 		})
 	}
 }
@@ -432,7 +432,7 @@ func TestUpdateThreads_updatesReportedWorkingThreads(t *testing.T) {
 
 	const updatedThreads = 7
 	curChunkBuilderThreads = 1
-	curChunkUploaderThreads = 1
+	setChunkUploaderThreads(1)
 	require.NoError(t, artifactoryutils.SaveTransferSettings(&artifactoryutils.TransferSettings{ThreadsNumber: updatedThreads}))
 
 	require.NoError(t, updateThreadsWithState(nil, false, stateManager))

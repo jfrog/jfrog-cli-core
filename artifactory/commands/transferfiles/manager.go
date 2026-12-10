@@ -205,6 +205,7 @@ func newProducerConsumerWrapper() producerConsumerWrapper {
 		stopped:                       stopped,
 		errorsQueue:                   errorsQueue,
 		folderQueue:                   newFolderQueueLimiter(builderQueueCapacity),
+		uploadQueue:                   newUploadQueueLimiter(defaultUploadQueueLimit(uploaderQueueCapacity)),
 	}
 }
 

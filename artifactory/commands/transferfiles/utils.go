@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	buildInfoUtils "github.com/jfrog/build-info-go/utils"
@@ -43,7 +44,9 @@ var AqlPaginationLimit = DefaultAqlPaginationLimit
 // How often the polling go routine of a phase checks the settings and stop files. A variable only so that tests can shorten it.
 var threadsUpdatePollInterval = waitTimeBetweenThreadsUpdateSeconds * time.Second
 var curChunkBuilderThreads int
-var curChunkUploaderThreads int
+
+// Read by the chunk builders (through the upload queue limit) while the settings poller updates it, hence atomic.
+var curChunkUploaderThreads atomic.Int64
 
 // Set the JFrog CLI temp dir to be ~/.jfrog/transfer/tmp/
 func initTempDir() (unsetTempDir func(), err error) {
@@ -150,7 +153,11 @@ func GetChunkBuilderThreads() int {
 }
 
 func GetChunkUploaderThreads() int {
-	return curChunkUploaderThreads
+	return int(curChunkUploaderThreads.Load())
+}
+
+func setChunkUploaderThreads(threads int) {
+	curChunkUploaderThreads.Store(int64(threads))
 }
 
 func transferFileHandler(phaseBase *phaseBase, file api.FileRepresentation, errorsChannelMng *ErrorsChannelMng) parallel.TaskFunc {
@@ -248,7 +255,8 @@ func transferFiles(files []api.FileRepresentation, base phaseBase, delayHelper d
 		if delayed {
 			continue
 		}
-		_, err = pcWrapper.chunkUploaderProducerConsumer.AddTaskWithError(transferFileHandler(&base, file, errorsChannelMng), pcWrapper.errorsQueue.AddError)
+		stop := func() bool { return ShouldStop(&base, &delayHelper, errorsChannelMng) }
+		err = pcWrapper.addUploadTask(transferFileHandler(&base, file, errorsChannelMng), base.repoKey, stop)
 		if errors.Is(err, errRunnerStopped) {
 			// The phase was stopped gracefully: not an error, the files that were not handed over are transferred by a resumed run.
 			return true, nil
@@ -288,16 +296,16 @@ func updateThreadsWithState(pcWrapper *producerConsumerWrapper, buildInfoRepo bo
 		return err
 	}
 	calculatedChunkBuilderThreads, calculatedChunkUploaderThreads := settings.CalcNumberOfThreads(buildInfoRepo)
-	if curChunkUploaderThreads != calculatedChunkUploaderThreads {
+	if GetChunkUploaderThreads() != calculatedChunkUploaderThreads {
 		if pcWrapper != nil {
 			if curChunkBuilderThreads != calculatedChunkBuilderThreads {
 				updateProducerConsumerMaxParallel(pcWrapper.chunkBuilderProducerConsumer, calculatedChunkBuilderThreads)
 			}
 			updateProducerConsumerMaxParallel(pcWrapper.chunkUploaderProducerConsumer, calculatedChunkUploaderThreads)
 		}
-		log.Info(fmt.Sprintf("Number of threads has been updated to %s (was %s).", strconv.Itoa(calculatedChunkUploaderThreads), strconv.Itoa(curChunkUploaderThreads)))
+		log.Info(fmt.Sprintf("Number of threads has been updated to %s (was %s).", strconv.Itoa(calculatedChunkUploaderThreads), strconv.Itoa(GetChunkUploaderThreads())))
 		curChunkBuilderThreads = calculatedChunkBuilderThreads
-		curChunkUploaderThreads = calculatedChunkUploaderThreads
+		setChunkUploaderThreads(calculatedChunkUploaderThreads)
 		if stateManager != nil {
 			if err = stateManager.SetWorkingThreads(calculatedChunkUploaderThreads); err != nil {
 				return err

@@ -141,7 +141,8 @@ func TestGetNonDockerTimeFrameFilesDiffWithPatterns(t *testing.T) {
 			receivedQuery = string(buf[:n])
 
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})
@@ -192,7 +193,8 @@ func TestGetNonDockerTimeFrameFilesDiffWithoutPatterns(t *testing.T) {
 			receivedQuery = string(buf[:n])
 
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})
@@ -246,7 +248,8 @@ func TestGetDockerTimeFrameFilesDiffWithPatterns(t *testing.T) {
 					},
 				}
 				w.WriteHeader(http.StatusOK)
-				response, _ := json.Marshal(mockAqlResults)
+				response, err := json.Marshal(mockAqlResults)
+				assert.NoError(t, err)
 				_, _ = w.Write(response)
 			} else {
 				// Second query - return dir content
@@ -256,7 +259,8 @@ func TestGetDockerTimeFrameFilesDiffWithPatterns(t *testing.T) {
 					},
 				}
 				w.WriteHeader(http.StatusOK)
-				response, _ := json.Marshal(mockAqlResults)
+				response, err := json.Marshal(mockAqlResults)
+				assert.NoError(t, err)
 				_, _ = w.Write(response)
 			}
 		}
@@ -307,7 +311,8 @@ func TestGetDockerTimeFrameFilesDiffListManifest(t *testing.T) {
 				Results: []servicesUtils.ResultItem{listManifestItem},
 			}
 			w.WriteHeader(http.StatusOK)
-			response, _ := json.Marshal(mockAqlResults)
+			response, err := json.Marshal(mockAqlResults)
+			assert.NoError(t, err)
 			_, _ = w.Write(response)
 		}
 	})
@@ -419,7 +424,8 @@ func TestGetDockerTimeFrameFilesDiffManyManifests(t *testing.T) {
 			results = manifestItems
 		}
 		w.WriteHeader(http.StatusOK)
-		response, _ := json.Marshal(servicesUtils.AqlSearchResult{Results: results})
+		response, err := json.Marshal(servicesUtils.AqlSearchResult{Results: results})
+		assert.NoError(t, err)
 		_, _ = w.Write(response)
 	})
 	defer testServer.Close()

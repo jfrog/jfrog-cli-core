@@ -171,11 +171,24 @@ func (node *Node) CheckCompleted() error {
 		var totalFilesCount uint32 = 0
 		var totalFilesSize uint64 = 0
 		for _, child := range node.children {
-			totalFilesCount += child.totalFilesCount
-			totalFilesSize += child.totalFilesSize
-			if child.NodeStatus < Completed {
+			// The child's fields are guarded by the child's own lock: a builder may be adding files to it right now.
+			// The lock order is always parent, then child. A child never takes its parent's lock while holding its own.
+			var childCompleted bool
+			var childFilesCount uint32
+			var childFilesSize uint64
+			if err := child.action(func(child *Node) error {
+				childCompleted = child.NodeStatus >= Completed
+				childFilesCount = child.totalFilesCount
+				childFilesSize = child.totalFilesSize
+				return nil
+			}); err != nil {
+				return err
+			}
+			if !childCompleted {
 				return nil
 			}
+			totalFilesCount += childFilesCount
+			totalFilesSize += childFilesSize
 		}
 		node.totalFilesCount += totalFilesCount
 		node.totalFilesSize += totalFilesSize

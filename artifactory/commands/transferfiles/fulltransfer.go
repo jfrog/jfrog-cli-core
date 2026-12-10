@@ -441,8 +441,10 @@ func (m *fullTransferPhase) handleFoundFile(pcWrapper *producerConsumerWrapper,
 	if err != nil {
 		return
 	}
-	_, err = pcWrapper.chunkUploaderProducerConsumer.AddTaskWithError(transferFileHandler(&m.phaseBase, file, errorsChannelMng), pcWrapper.errorsQueue.AddError)
-	return
+	// addUploadTask may wait for room in the upload queue. If the phase stops meanwhile, the file counted above is not handed
+	// over: its node stays unfinished and a resumed run transfers it (TestStopGracefullyReleasesBuildersWaitingOnTheUploadLimit).
+	stop := func() bool { return ShouldStop(&m.phaseBase, &delayHelper, errorsChannelMng) }
+	return pcWrapper.addUploadTask(transferFileHandler(&m.phaseBase, file, errorsChannelMng), m.repoKey, stop)
 }
 
 func getFolderRelativePath(folderName, relativeLocation string) string {

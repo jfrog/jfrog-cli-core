@@ -53,7 +53,7 @@ func runProducerAfterStopAndClose(t *testing.T, produce func(pcWrapper *producer
 	runnersClosed := make(chan struct{})
 	go func() {
 		defer close(runnersClosed)
-		assert.NoError(t, runProducerConsumers(&pcWrapper))
+		assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
 	}()
 
 	firstBatchHandedOver := make(chan error, 1)

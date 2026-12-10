@@ -53,7 +53,7 @@ func TestTransferFiles_invokesExecutorPerCandidateAndReportsFailure(t *testing.T
 	assert.NoError(t, err)
 	assert.False(t, shouldStop)
 
-	assert.NoError(t, runProducerConsumers(&pcWrapper))
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
 	errorsChannelMng.close()
 	readWg.Wait()
 
@@ -81,7 +81,7 @@ func TestTransferFiles_preservesNonEmptyDirFlag(t *testing.T) {
 	shouldStop, err := transferFiles(files, base, delayHelper, &errorsChannelMng, &pcWrapper)
 	assert.NoError(t, err)
 	assert.False(t, shouldStop)
-	assert.NoError(t, runProducerConsumers(&pcWrapper))
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
 
 	require.Len(t, executor.candidates, 1)
 	assert.True(t, executor.candidates[0].NonEmptyDir)

@@ -88,7 +88,7 @@ func TestFolderTraversal_schedulesFileTransfer(t *testing.T) {
 	err = phase.transferFolder(node, folderParams{relativePath: "."}, "", &pcWrapper, delayHelper, &errorsChannelMng)
 	assert.NoError(t, err)
 
-	assert.NoError(t, runProducerConsumers(&pcWrapper))
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
 
 	assert.Equal(t, 1, executor.callCount, "folder traversal should schedule FileTransfer.TransferFile per file")
 }

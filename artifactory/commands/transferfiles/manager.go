@@ -92,6 +92,7 @@ func (ftm *transferManager) doTransfer(pcWrapper *producerConsumerWrapper, trans
 	}
 	// Transfer action to execute.
 	runWaitGroup.Add(1)
+	actionDone := make(chan struct{})
 	var actionErr error
 	var delayUploadHelper = delayUploadHelper{
 		ftm.delayUploadComparisonFunctions,
@@ -99,6 +100,8 @@ func (ftm *transferManager) doTransfer(pcWrapper *producerConsumerWrapper, trans
 	}
 	go func() {
 		defer runWaitGroup.Done()
+		// Signals that the action will not add any more tasks, whether it succeeded, failed or was stopped.
+		defer close(actionDone)
 		actionErr = transferAction(pcWrapper, delayUploadHelper, &errorsChannelMng)
 		if pcWrapper == nil {
 			pollingTasksManager.stop()
@@ -106,7 +109,7 @@ func (ftm *transferManager) doTransfer(pcWrapper *producerConsumerWrapper, trans
 	}()
 
 	// Run producer consumers. This is a blocking function, which makes sure the producer consumers are closed before anything else.
-	executionErr := runProducerConsumers(pcWrapper)
+	executionErr := runProducerConsumers(pcWrapper, actionDone)
 	pollingTasksManager.stop()
 	// Wait for 'transferAction', producer consumers and polling go routines to exit.
 	runWaitGroup.Wait()
@@ -209,7 +212,11 @@ func newProducerConsumerWrapper() producerConsumerWrapper {
 	}
 }
 
-func runProducerConsumers(pcWrapper *producerConsumerWrapper) (executionErr error) {
+// Runs the producer consumers until all tasks are done.
+// 'actionDone' is closed once the transfer action, which may add tasks directly to the chunk uploader without going through
+// a chunk builder task, has returned. The uploader is kept open until then, since it can look idle while such a producer
+// is busy (for example, fetching the next AQL page). A nil 'actionDone' means the action adds tasks only before this call.
+func runProducerConsumers(pcWrapper *producerConsumerWrapper, actionDone <-chan struct{}) (executionErr error) {
 	go func() {
 		pcWrapper.chunkUploaderProducerConsumer.Run()
 	}()
@@ -221,6 +228,9 @@ func runProducerConsumers(pcWrapper *producerConsumerWrapper) (executionErr erro
 	}()
 
 	pcWrapper.chunkBuilderProducerConsumer.Run()
+	if actionDone != nil {
+		<-actionDone
+	}
 	if pcWrapper.chunkUploaderProducerConsumer.IsStarted() {
 		pcWrapper.chunkUploaderProducerConsumer.ResetFinishNotificationIfActive()
 		<-pcWrapper.chunkUploaderProducerConsumer.GetFinishedNotification()

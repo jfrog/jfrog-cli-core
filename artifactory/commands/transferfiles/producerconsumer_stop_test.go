@@ -137,7 +137,7 @@ func TestFullTransferPhaseStopGracefullyDoesNotCancelRunners(t *testing.T) {
 	default:
 	}
 	done := make(chan error, 1)
-	go func() { done <- runProducerConsumers(&pcWrapper) }()
+	go func() { done <- runProducerConsumers(&pcWrapper, nil) }()
 	select {
 	case err = <-done:
 		assert.NoError(t, err)
@@ -162,7 +162,7 @@ func TestPhaseBaseStopGracefullyIsUnchanged(t *testing.T) {
 	_, err = pcWrapper.chunkUploaderProducerConsumer.AddTask(func(int) error { return nil })
 	assert.EqualError(t, err, "runner stopped")
 	done := make(chan error, 1)
-	go func() { done <- runProducerConsumers(&pcWrapper) }()
+	go func() { done <- runProducerConsumers(&pcWrapper, nil) }()
 	select {
 	case err = <-done:
 		assert.NoError(t, err)

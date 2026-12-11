@@ -39,7 +39,7 @@ func TestStopGracefully(t *testing.T) {
 		_, err = chunkBuilderProducerConsumer.AddTask(createCounterTask(&builderCounter))
 		assert.NoError(t, err)
 	}
-	err = runProducerConsumers(pBase.pcDetails)
+	err = runProducerConsumers(pBase.pcDetails, nil)
 	assert.NoError(t, err)
 
 	// Wait for no active threads

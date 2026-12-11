@@ -336,7 +336,7 @@ func startWalkWithOptions(t *testing.T, stateManager *state.TransferStateManager
 			defer close(actionDone)
 			outcome.actionErr = phase.folderTraversalAction(&pcWrapper, delayHelper, &errorsChannelMng)
 		}()
-		outcome.executionErr = runProducerConsumers(&pcWrapper)
+		outcome.executionErr = runProducerConsumers(&pcWrapper, nil)
 		<-actionDone
 		run.done <- outcome
 	}()

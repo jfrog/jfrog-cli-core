@@ -1,12 +1,19 @@
 package transferconfigmerge
 
 import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	commonTests "github.com/jfrog/jfrog-cli-core/v2/common/tests"
+	coreTests "github.com/jfrog/jfrog-cli-core/v2/utils/tests"
 	"github.com/jfrog/jfrog-client-go/access/services"
 	artifactoryServices "github.com/jfrog/jfrog-client-go/artifactory/services"
 	clientutils "github.com/jfrog/jfrog-client-go/utils"
+	"github.com/jfrog/jfrog-client-go/utils/log"
 	"github.com/stretchr/testify/assert"
-	"strings"
-	"testing"
 )
 
 const (
@@ -102,4 +109,78 @@ func TestCompareInterfaces(t *testing.T) {
 	assert.NoError(t, err)
 	// Expect 5 differences (password should be filtered)
 	assert.Len(t, strings.Split(diff, ";"), 5)
+}
+
+// The response of Artifactory when it refuses to create a remote repository whose URL it blocks
+const blockedRemoteUrlResponse = "{\n  \"errors\" : [ {\n    \"status\" : 400,\n    \"message\" : \"Found a remote repository(ies) containing blacklisted URLs\"\n  } ]\n}"
+
+// m5: the merge command shares the transfer of the repositories with transfer-config. A remote repository that the target refuses for
+// its URL is skipped, the other repositories are created, and the command fails. The error is a single line, which the table output
+// shows in one cell. The details are in the log.
+func TestTransferConfigMergeSkipsRemoteWithBlockedUrl(t *testing.T) {
+	sourceRepos := []artifactoryServices.RepositoryDetails{{Key: "blocked-remote", Type: "remote"}, {Key: "ok-remote", Type: "remote"}, {Key: "a-local", Type: "local"}}
+	var mu sync.Mutex
+	var created []string
+	sourceServer, sourceDetails, _ := commonTests.CreateRtRestsMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.RequestURI == "/api/system/version":
+			// Below the projects version: no projects to merge, and no Access calls
+			respondMerge(t, w, http.StatusOK, `{"version":"6.23.21"}`)
+		case r.RequestURI == "/api/repositories":
+			body, err := json.Marshal(sourceRepos)
+			assert.NoError(t, err)
+			respondMerge(t, w, http.StatusOK, string(body))
+		case r.RequestURI == "/api/system/decrypt", r.RequestURI == "/api/system/encrypt":
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.RequestURI, "/api/repositories/"):
+			repoKey := strings.TrimPrefix(r.RequestURI, "/api/repositories/")
+			rclass := "remote"
+			if repoKey == "a-local" {
+				rclass = "local"
+			}
+			respondMerge(t, w, http.StatusOK, `{"key":"`+repoKey+`","rclass":"`+rclass+`","packageType":"generic","url":"https://example.invalid/"}`)
+		default:
+			assert.Fail(t, "Unexpected source request: "+r.Method+" "+r.RequestURI)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer sourceServer.Close()
+	targetServer, targetDetails, _ := commonTests.CreateRtRestsMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.RequestURI == "/api/repositories":
+			respondMerge(t, w, http.StatusOK, "[]")
+		case r.Method == http.MethodPut && r.RequestURI == "/api/repositories/blocked-remote":
+			respondMerge(t, w, http.StatusBadRequest, blockedRemoteUrlResponse)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.RequestURI, "/api/repositories/"):
+			mu.Lock()
+			created = append(created, strings.TrimPrefix(r.RequestURI, "/api/repositories/"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			assert.Fail(t, "Unexpected target request: "+r.Method+" "+r.RequestURI)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer targetServer.Close()
+	stdout, stderr, previousLog := coreTests.RedirectLogOutputToBuffer()
+	defer log.SetLogger(previousLog)
+
+	csvPath, err := NewTransferConfigMergeCommand(sourceDetails, targetDetails).Run()
+
+	assert.Empty(t, csvPath)
+	assert.Equal(t, []string{"ok-remote", "a-local"}, created, "the transfer continues after the skipped repository")
+	output := stdout.String() + stderr.String()
+	assert.NotContains(t, output, "Config transfer merge completed successfully!")
+	if assert.Error(t, err, "the command must fail") {
+		assert.Contains(t, err.Error(), "blocked-remote")
+		assert.NotContains(t, err.Error(), "\n", "the error is a single line")
+	}
+	assert.Contains(t, output, "--exclude-repos", "the details are in the log")
+	assert.Contains(t, output, "blocks internal or private URLs", "the details are in the log")
+}
+
+func respondMerge(t *testing.T, w http.ResponseWriter, status int, body string) {
+	w.WriteHeader(status)
+	_, err := w.Write([]byte(body)) // #nosec G705 -- test mock server writing a fixed fixture
+	assert.NoError(t, err)
 }

@@ -3,6 +3,7 @@ package transferconfig
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
+	"github.com/jfrog/jfrog-client-go/http/httpclient"
 	clientutils "github.com/jfrog/jfrog-client-go/utils"
 	"github.com/jfrog/jfrog-client-go/utils/errorutils"
 	"github.com/jfrog/jfrog-client-go/utils/io/fileutils"
@@ -37,6 +39,15 @@ const (
 	minTransferConfigArtifactoryVersion = "6.23.21"
 )
 
+// After the import, the target may reject the source credentials with 401 for a while: the import replaces the keys that
+// the tokens are verified with, and the target Access may take a few minutes to apply them on all its nodes.
+// The ping after the import, and the native import status polling after the credentials switch, wait for that.
+// Variables and not constants, so that tests do not have to wait.
+var (
+	sourceCredentialsAcceptanceTimeout = 3 * time.Minute
+	sourceCredentialsRetryInterval     = 10 * time.Second
+)
+
 type TransferConfigCommand struct {
 	commandsUtils.TransferConfigBase
 	dryRun           bool
@@ -45,10 +56,18 @@ type TransferConfigCommand struct {
 	preChecks        bool
 	sourceWorkingDir string
 	targetWorkingDir string
+	importer         configImporter
+	method           ConfigTransferMethod
+	// Set by resolveImporter: whether the auto method chose the plugin, and the target version it was chosen by
+	pluginChosenByAuto       bool
+	targetArtifactoryVersion string
 }
 
 func NewTransferConfigCommand(sourceServer, targetServer *config.ServerDetails) *TransferConfigCommand {
-	return &TransferConfigCommand{TransferConfigBase: *commandsUtils.NewTransferConfigBase(sourceServer, targetServer)}
+	tcc := &TransferConfigCommand{TransferConfigBase: *commandsUtils.NewTransferConfigBase(sourceServer, targetServer), method: ConfigTransferMethodAuto}
+	// The importer is chosen by validateMinVersion, once the target Artifactory version is known. The plugin importer is the default.
+	tcc.importer = newPluginImporter(tcc)
+	return tcc
 }
 
 func (tcc *TransferConfigCommand) CommandName() string {
@@ -72,6 +91,12 @@ func (tcc *TransferConfigCommand) SetVerbose(verbose bool) *TransferConfigComman
 
 func (tcc *TransferConfigCommand) SetPreChecks(preChecks bool) *TransferConfigCommand {
 	tcc.preChecks = preChecks
+	return tcc
+}
+
+// SetConfigTransferMethod sets the way the config is imported to the target. The default is ConfigTransferMethodAuto.
+func (tcc *TransferConfigCommand) SetConfigTransferMethod(method ConfigTransferMethod) *TransferConfigCommand {
+	tcc.method = method
 	return tcc
 }
 
@@ -150,17 +175,34 @@ func (tcc *TransferConfigCommand) Run() (err error) {
 		return
 	}
 
+	err = tcc.transferRepositoriesAndConclude(selectedRepos, remoteRepos)
+	return
+}
+
+// Phase 5: create the repositories on the target. The transfer is reported successful only if every repository was created.
+func (tcc *TransferConfigCommand) transferRepositoriesAndConclude(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepos []interface{}) error {
 	tcc.LogTitle("Phase 5/5 - Import repositories to the target Artifactory")
-	if err = tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
-		return
+	if err := tcc.TransferRepositoriesToTarget(selectedRepos, remoteRepos); err != nil {
+		var skippedErr *commandsUtils.SkippedRepositoriesError
+		if errors.As(err, &skippedErr) {
+			// Phase 4 imported the config, and some repositories were skipped: the user may go on with transfer-files after handling them.
+			// When a later error stopped phase 5 as well, the error also includes it, and some other repositories may be missing too.
+			log.Output()
+			tcc.logPostTransferReminders()
+		}
+		return err
 	}
 
 	// If config transfer passed successfully, add conclusion message
 	log.Output()
 	log.Info("Config transfer completed successfully!")
+	tcc.logPostTransferReminders()
+	return nil
+}
+
+func (tcc *TransferConfigCommand) logPostTransferReminders() {
 	tcc.LogIfFederatedMemberRemoved()
 	log.Info("☝️  Please make sure to disable configuration transfer in MyJFrog before running the 'jf transfer-files' command.")
-	return
 }
 
 // Create the directory containing the Artifactory export content
@@ -239,13 +281,13 @@ func (tcc *TransferConfigCommand) printWarnings() (err error) {
 	return nil
 }
 
-// Make sure the target Artifactory is empty, by counting the number of the users. If it is bigger than 1, return an error.
-// Also, make sure that the config-import plugin is installed
+// Make sure the target Artifactory is ready for the import, by verifying it with the config importer (for the plugin importer:
+// the config-import plugin is installed and the user is admin).
+// Unless the force flag is set, also make sure the target is empty, by counting the number of the users. If it is bigger than 2, return an error.
 func (tcc *TransferConfigCommand) validateTargetServer() error {
-	// Verify installation of the config-import plugin in the target server and make sure that the user is admin
-	log.Info("Verifying config-import plugin is installed in the target server...")
-	if err := tcc.verifyConfigImportPlugin(); err != nil {
-		return err
+	// Verify the target server is ready for the import (plugin: the config-import plugin is installed and the user is admin)
+	if err := tcc.importer.verify(); err != nil {
+		return tcc.hintNativeMethod(err)
 	}
 
 	if tcc.force {
@@ -263,46 +305,23 @@ func (tcc *TransferConfigCommand) validateTargetServer() error {
 	return nil
 }
 
-func (tcc *TransferConfigCommand) verifyConfigImportPlugin() error {
-	artifactoryUrl := clientutils.AddTrailingSlashIfNeeded(tcc.TargetServerDetails.GetArtifactoryUrl())
-
-	// Create rtDetails
-	rtDetails, err := commandsUtils.CreateArtifactoryClientDetails(tcc.TargetArtifactoryManager)
-	if err != nil {
-		return err
-	}
-
-	// Get config-import plugin version
-	configImportVersionUrl := artifactoryUrl + commandsUtils.PluginsExecuteRestApi + "configImportVersion"
-	configImportPluginVersion, err := commandsUtils.GetTransferPluginVersion(tcc.TargetArtifactoryManager.Client(), configImportVersionUrl, "config-import", commandsUtils.Target, rtDetails)
-	if err != nil {
-		return err
-	}
-	log.Info("config-import plugin version: " + configImportPluginVersion)
-
-	// Execute 'GET /api/plugins/execute/checkPermissions'
-	resp, body, _, err := tcc.TargetArtifactoryManager.Client().SendGet(artifactoryUrl+commandsUtils.PluginsExecuteRestApi+"checkPermissions"+tcc.getWorkingDirParam(), false, rtDetails)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Unexpected status received: 403 if the user is not admin, 500+ if there is a server error
-	messageFormat := fmt.Sprintf("Target server response: %s.\n%s", resp.Status, body)
-	return errors.New(messageFormat)
-}
-
 // Creates the Pre-checks runner for the config import command
 func (tcc *TransferConfigCommand) NewPreChecksRunner(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) (runner *precheckrunner.PreCheckRunner) {
 	runner = precheckrunner.NewPreChecksRunner()
-
-	// Add pre-checks here
-	runner.AddCheck(precheckrunner.NewRepositoryNamingCheck(selectedRepos))
-	runner.AddCheck(precheckrunner.NewRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
-
+	for _, check := range tcc.buildPreChecks(selectedRepos, remoteRepositories) {
+		runner.AddCheck(check)
+	}
 	return
+}
+
+// buildPreChecks returns the pre-checks of the config transfer, in their execution order
+func (tcc *TransferConfigCommand) buildPreChecks(selectedRepos map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) []precheckrunner.PreCheck {
+	checks := []precheckrunner.PreCheck{precheckrunner.NewRepositoryNamingCheck(selectedRepos)}
+	// The remote repositories check runs through the same API as the import: the native config transfer API, or the config-import plugin
+	if tcc.usesNativeImporter() {
+		return append(checks, precheckrunner.NewNativeRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
+	}
+	return append(checks, precheckrunner.NewRemoteRepositoryCheck(&tcc.TargetArtifactoryManager, remoteRepositories))
 }
 
 func (tcc *TransferConfigCommand) getEncryptedItems(selectedSourceRepos map[utils.RepoType][]services.RepositoryDetails) (configXml string, remoteRepositories []interface{}, err error) {
@@ -374,59 +393,37 @@ func (tcc *TransferConfigCommand) exportSourceArtifactory() (string, func() erro
 
 // Import from the input buffer to the target Artifactory
 func (tcc *TransferConfigCommand) importToTargetArtifactory(buffer *bytes.Buffer) (err error) {
-	artifactoryUrl := clientutils.AddTrailingSlashIfNeeded(tcc.TargetServerDetails.GetArtifactoryUrl())
-	var timestamp []byte
-
-	// Create rtDetails
-	rtDetails, err := commandsUtils.CreateArtifactoryClientDetails(tcc.TargetArtifactoryManager)
+	importRef, err := tcc.importer.start(buffer)
 	if err != nil {
-		return err
-	}
-
-	// Sometimes, POST api/plugins/execute/configImport return unexpectedly 404 errors, although the config-import plugin is installed.
-	// To overcome this issue, we use a custom retryExecutor and not the default retry executor that retries only on HTTP errors >= 500.
-	retryExecutor := clientutils.RetryExecutor{
-		MaxRetries:               importStartRetries,
-		RetriesIntervalMilliSecs: importStartRetriesIntervalMilliSecs,
-		ErrorMessage:             fmt.Sprintf("Failed to start the config import process in %s", artifactoryUrl),
-		LogMsgPrefix:             "[Config import]",
-		ExecutionHandler: func() (shouldRetry bool, err error) {
-			// Start the config import async process
-			resp, body, err := tcc.TargetArtifactoryManager.Client().SendPost(artifactoryUrl+commandsUtils.PluginsExecuteRestApi+"configImport"+tcc.getWorkingDirParam(), buffer.Bytes(), rtDetails)
-			if err != nil {
-				return false, err
-			}
-			if err = errorutils.CheckResponseStatusWithBody(resp, body, http.StatusOK); err != nil {
-				return true, err
-			}
-
-			log.Debug("Artifactory response:", resp.Status)
-			timestamp = body
-			log.Info("Config import timestamp: " + string(timestamp))
-			return false, nil
-		},
-	}
-
-	if err = retryExecutor.Execute(); err != nil {
 		return err
 	}
 
 	// Wait for config import completion
-	return tcc.waitForImportCompletion(rtDetails, timestamp)
+	return tcc.waitForImportCompletion(importRef, tcc.importer.pollingAction(importRef))
 }
 
-func (tcc *TransferConfigCommand) waitForImportCompletion(rtDetails *httputils.HttpClientDetails, importTimestamp []byte) error {
+func (tcc *TransferConfigCommand) waitForImportCompletion(importRef string, pollingAction httputils.PollingAction) error {
 	artifactoryUrl := clientutils.AddTrailingSlashIfNeeded(tcc.TargetServerDetails.GetArtifactoryUrl())
 
+	// The polling timed out if the last action did not stop it. The type of the error cannot tell: an action may stop
+	// with the HTTP client's own retry timeout error, when a status request keeps failing.
+	pollingStopped := false
 	pollingExecutor := &httputils.PollingExecutor{
-		Timeout:         importPollingTimeout,
+		Timeout:         tcc.importer.pollingTimeout(),
 		PollingInterval: importPollingInterval,
 		MsgPrefix:       "Waiting for config import completion in Artifactory server at " + artifactoryUrl,
-		PollingAction:   tcc.createImportPollingAction(rtDetails, artifactoryUrl, importTimestamp),
+		PollingAction: func() (shouldStop bool, responseBody []byte, err error) {
+			shouldStop, responseBody, err = pollingAction()
+			pollingStopped = shouldStop
+			return
+		},
 	}
 
 	body, err := pollingExecutor.Execute()
 	if err != nil {
+		if !pollingStopped {
+			return tcc.importer.pollingTimeoutError(importRef, err)
+		}
 		return err
 	}
 	log.Info(fmt.Sprintf("Logs from Artifactory:\n%s", body))
@@ -436,52 +433,28 @@ func (tcc *TransferConfigCommand) waitForImportCompletion(rtDetails *httputils.H
 	return nil
 }
 
-func (tcc *TransferConfigCommand) createImportPollingAction(rtDetails *httputils.HttpClientDetails, artifactoryUrl string, importTimestamp []byte) httputils.PollingAction {
-	return func() (shouldStop bool, responseBody []byte, err error) {
-		// Get config import status
-		resp, body, err := tcc.TargetArtifactoryManager.Client().SendPost(artifactoryUrl+commandsUtils.PluginsExecuteRestApi+"configImportStatus"+tcc.getWorkingDirParam(), importTimestamp, rtDetails)
-		if err != nil {
-			return true, nil, err
-		}
+// After the config import, the user used for the target Artifactory server does not exist anymore, because the import replaces
+// all users. Switch the target server details and service managers to use the credentials of the source Artifactory server.
+// Returns the client details of the new target Artifactory service manager.
+func (tcc *TransferConfigCommand) switchTargetToSourceCredentials() (*httputils.HttpClientDetails, error) {
+	newServerDetails := tcc.TargetServerDetails
+	newServerDetails.SetUser(tcc.SourceServerDetails.GetUser())
+	newServerDetails.SetPassword(tcc.SourceServerDetails.GetPassword())
+	newServerDetails.SetAccessToken(tcc.SourceServerDetails.GetAccessToken())
 
-		// 200 - Import completed
-		if resp.StatusCode == http.StatusOK {
-			return true, body, nil
-		}
-
-		// 202 - Import in progress
-		if resp.StatusCode == http.StatusAccepted {
-			return false, nil, nil
-		}
-
-		// Unexpected status
-		if err = errorutils.CheckResponseStatusWithBody(resp, body, http.StatusUnauthorized, http.StatusForbidden); err != nil {
-			return false, nil, err
-		}
-
-		// 401 or 403 - The user used for the target Artifactory server does not exist anymore.
-		// This is perfectly normal, because the import caused the user to be deleted. We can now use the credentials of the source Artifactory server.
-		newServerDetails := tcc.TargetServerDetails
-		newServerDetails.SetUser(tcc.SourceServerDetails.GetUser())
-		newServerDetails.SetPassword(tcc.SourceServerDetails.GetPassword())
-		newServerDetails.SetAccessToken(tcc.SourceServerDetails.GetAccessToken())
-
-		tcc.TargetArtifactoryManager, err = utils.CreateServiceManager(newServerDetails, -1, 0, false)
-		if err != nil {
-			return true, nil, err
-		}
-		tcc.TargetAccessManager, err = utils.CreateAccessServiceManager(newServerDetails, false)
-		if err != nil {
-			return true, nil, err
-		}
-		rtDetails, err = commandsUtils.CreateArtifactoryClientDetails(tcc.TargetArtifactoryManager)
-		if err != nil {
-			return true, nil, err
-		}
-
-		// After 401 or 403, the server credentials are fixed, and therefore we can run again
-		return false, nil, nil
+	if err := tcc.createTargetServiceManagers(newServerDetails, false); err != nil {
+		return nil, err
 	}
+	return commandsUtils.CreateArtifactoryClientDetails(tcc.TargetArtifactoryManager)
+}
+
+// Replaces the target Artifactory and Access service managers with ones that use the given server details
+func (tcc *TransferConfigCommand) createTargetServiceManagers(serverDetails *config.ServerDetails, dryRun bool) (err error) {
+	if tcc.TargetArtifactoryManager, err = utils.CreateServiceManager(serverDetails, -1, 0, dryRun); err != nil {
+		return
+	}
+	tcc.TargetAccessManager, err = utils.CreateAccessServiceManager(serverDetails, false)
+	return
 }
 
 func (tcc *TransferConfigCommand) updateServerDetails() error {
@@ -501,8 +474,7 @@ func (tcc *TransferConfigCommand) updateServerDetails() error {
 	newTargetServerDetails.ClientCertKeyPath = tcc.SourceServerDetails.ClientCertKeyPath
 
 	// Ping to validate the transfer ended successfully
-	pingCmd := generic.NewPingCommand().SetServerDetails(newTargetServerDetails)
-	err := pingCmd.Run()
+	err := pingWithSourceCredentials(newTargetServerDetails, usesAccessToken(tcc.SourceServerDetails))
 	if err != nil {
 		return err
 	}
@@ -515,17 +487,98 @@ func (tcc *TransferConfigCommand) updateServerDetails() error {
 		return err
 	}
 	tcc.TargetServerDetails = newTargetServerDetails
-	return nil
+	// The next phases use the credentials that the ping has just verified, and not the target ones, which the import replaced
+	return tcc.createTargetServiceManagers(newTargetServerDetails, tcc.dryRun)
 }
 
-func (tcc *TransferConfigCommand) getWorkingDirParam() string {
-	if tcc.targetWorkingDir != "" {
-		return "?params=workingDir=" + tcc.targetWorkingDir
+// Pings the target with the source credentials, after the import. With an access token, a 401 may only mean that the target
+// does not accept it yet (see sourceCredentialsAcceptanceTimeout): the ping is then retried until the timeout. With a username
+// and password, each 401 counts as a failed login on the target and may lock the user, so the ping is not retried.
+// Any other error fails at once.
+func pingWithSourceCredentials(serverDetails *config.ServerDetails, retryUnauthorized bool) error {
+	maxRetries := 0
+	if retryUnauthorized && sourceCredentialsRetryInterval > 0 {
+		maxRetries = int(sourceCredentialsAcceptanceTimeout / sourceCredentialsRetryInterval)
 	}
-	return ""
+	retries := 0
+	retryExecutor := clientutils.RetryExecutor{
+		MaxRetries:               maxRetries,
+		RetriesIntervalMilliSecs: int(sourceCredentialsRetryInterval.Milliseconds()),
+		ExecutionHandler: func() (shouldRetry bool, err error) {
+			err = generic.NewPingCommand().SetServerDetails(serverDetails).Run()
+			var responseErr *errorutils.HttpResponseError
+			if !retryUnauthorized || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusUnauthorized {
+				return false, err
+			}
+			if retries == maxRetries {
+				return false, sourceCredentialsRejectedError(err, serverDetails.ServerId)
+			}
+			retries++
+			log.Warn(fmt.Sprintf("%s Will try again in %d seconds.", sourceCredentialsNotAcceptedYetMessage(responseErr.Status, responseErr.Body),
+				int(sourceCredentialsRetryInterval.Seconds())))
+			return true, nil
+		},
+	}
+	return retryExecutor.Execute()
 }
 
-// Make sure that the source Artifactory version is sufficient.
+// Returns true if the requests with the given server details are authenticated with an access token (Bearer). Unlike a
+// username and password (Basic), a rejected access token is not counted as a failed login on the server.
+// An API key given as an access token is sent as a password, as the HTTP client does.
+func usesAccessToken(serverDetails *config.ServerDetails) bool {
+	return serverDetails.AccessToken != "" && !httpclient.IsApiKey(serverDetails.AccessToken)
+}
+
+// The warning logged when the target rejects the source access token with 401, which the command waits for.
+// It shows the server response, so that a permanent cause (an expired token, for example) can be told from the lag.
+func sourceCredentialsNotAcceptedYetMessage(status string, body []byte) string {
+	return fmt.Sprintf("The target Artifactory does not accept the source Artifactory credentials yet (server response: %s), "+
+		"probably because the imported keys are still being applied.", responseSummary(status, body))
+}
+
+// The maximum length of a server response body in a log line
+const maxLoggedResponseBodyLength = 256
+
+// Returns the status and the message of a server response, in one line: the messages of an Artifactory error body
+// ({"errors":[{"message":...}]}), or else the body itself, shortened
+func responseSummary(status string, body []byte) string {
+	var errorsBody struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	var messages []string
+	if json.Unmarshal(body, &errorsBody) == nil {
+		for _, responseError := range errorsBody.Errors {
+			if responseError.Message != "" {
+				messages = append(messages, responseError.Message)
+			}
+		}
+	}
+	message := strings.Join(messages, "; ")
+	if message == "" {
+		message = strings.Join(strings.Fields(string(body)), " ")
+		if len(message) > maxLoggedResponseBodyLength {
+			message = message[:maxLoggedResponseBodyLength] + "..."
+		}
+	}
+	if message == "" {
+		return status
+	}
+	return status + " - " + message
+}
+
+// Returns the error of a target that still rejects the source credentials after the import, when the wait for them is over.
+// It keeps the server response, and tells what was done and how to continue. The CLI configuration of the target server was
+// not updated, so it must be set to the source credentials before the command is run again.
+func sourceCredentialsRejectedError(responseErr error, targetServerId string) error {
+	return errorutils.CheckError(fmt.Errorf("%w\nThe config was imported to the target Artifactory, but the target does not accept the source "+
+		"Artifactory credentials yet, so the repositories were not transferred. Once the source credentials work on the target, "+
+		"set them for the target server in the JFrog CLI configuration ('jf config edit %s') and run the command again with --force",
+		responseErr, targetServerId))
+}
+
+// Make sure that the source Artifactory version is sufficient, and choose the config importer according to the target Artifactory version.
 // Returns the source Artifactory version.
 func (tcc *TransferConfigCommand) validateMinVersion() (sourceArtifactoryVersion string, err error) {
 	log.Info("Verifying minimum version of the source server...")
@@ -548,8 +601,11 @@ func (tcc *TransferConfigCommand) validateMinVersion() (sourceArtifactoryVersion
 	// Validate that the target Artifactory server version is >= than the source Artifactory server version
 	if !version.NewVersion(targetArtifactoryVersion).AtLeast(sourceArtifactoryVersion) {
 		err = errorutils.CheckErrorf("The source Artifactory version (%s) can't be higher than the target Artifactory version (%s).", sourceArtifactoryVersion, targetArtifactoryVersion)
+		return
 	}
 
+	// Choose the config importer by the target version, which was just fetched. This must be done before validateTargetServer verifies the target.
+	err = tcc.resolveImporter(targetArtifactoryVersion)
 	return
 }
 

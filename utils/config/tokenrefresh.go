@@ -99,7 +99,8 @@ func tokenRefreshHandler(currentAccessToken string, tokenType TokenType) (newAcc
 		return
 	}
 
-	serverConfiguration, err := GetSpecificConfig(tokenRefreshServerId, true, false)
+	// Token refresh must keep working whatever the password policy says, so it skips the check.
+	serverConfiguration, err := getSpecificConfig(tokenRefreshServerId, true, false)
 	if err != nil {
 		return
 	}

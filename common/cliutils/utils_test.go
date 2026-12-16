@@ -8,7 +8,9 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/common/commands"
 	testUtils "github.com/jfrog/jfrog-cli-core/v2/utils/tests"
 
+	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
+	clientLog "github.com/jfrog/jfrog-client-go/utils/log"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -140,6 +142,41 @@ func TestShouldOfferConfig_AgentSkipsPrompt(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tt.wantOffer, offer)
+		})
+	}
+}
+
+func TestCreateServerDetailsWithConfigOfferChecksPasswordFlag(t *testing.T) {
+	// Do not offer to configure a server: no prompt in tests.
+	t.Setenv(coreutils.CI, "true")
+	referenceToken := testUtils.DummyReferenceToken()
+	testCases := []struct {
+		name       string
+		serverId   string
+		password   string
+		expectWarn bool
+	}{
+		{name: "password", serverId: "flags-password", password: "password", expectWarn: true},
+		{name: "reference token", serverId: "flags-reference-token", password: referenceToken, expectWarn: false},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			serverId := testUtils.UniqueServerId(testCase.serverId)
+			stdout, stderr, previousLog := testUtils.RedirectLogOutputToBuffer()
+			defer clientLog.SetLogger(previousLog)
+			details, err := CreateServerDetailsWithConfigOffer(func() (*config.ServerDetails, error) {
+				return &config.ServerDetails{ServerId: serverId, Url: "https://acme.jfrog.io/", User: "admin", Password: testCase.password}, nil
+			}, false)
+			assert.NoError(t, err)
+			// Under the warn policy, the flags are used as given.
+			assert.Equal(t, testCase.password, details.Password)
+			// The warning is a log line: it goes to stderr and never to the command output.
+			assert.NotContains(t, stdout.String(), "--password accepts only a reference token")
+			if testCase.expectWarn {
+				assert.Contains(t, stderr.String(), "Server ID '"+serverId+"': --password accepts only a reference token.")
+			} else {
+				assert.NotContains(t, stderr.String(), "--password accepts only a reference token")
+			}
 		})
 	}
 }

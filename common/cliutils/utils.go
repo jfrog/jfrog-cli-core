@@ -224,6 +224,9 @@ func CreateServerDetailsWithConfigOffer(createServerDetails func() (*config.Serv
 	// For security reasons, we'd like to avoid using part of the connection details from command options and the rest from the config.
 	// Either use command options only or config only.
 	if credentialsChanged(details) {
+		if err = config.EnforcePasswordPolicy(config.FromFlag, details.ServerId, details.Password); err != nil {
+			return nil, err
+		}
 		return details, nil
 	}
 

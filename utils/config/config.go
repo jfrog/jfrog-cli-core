@@ -51,7 +51,26 @@ func IsServerConfExists() (bool, error) {
 // Returns the configured server or error if the server id was not found.
 // If defaultOrEmpty: return empty details if no configurations found, or default conf for empty serverId.
 // Exclude refreshable tokens when working with external tools (build tools, curl, etc.) or when sending requests not via ArtifactoryHttpClient.
+// The server's saved password is checked against the password policy (see EnforcePasswordPolicy).
 func GetSpecificConfig(serverId string, defaultOrEmpty bool, excludeRefreshableTokens bool) (*ServerDetails, error) {
+	details, err := getSpecificConfig(serverId, defaultOrEmpty, excludeRefreshableTokens)
+	if err != nil {
+		return nil, err
+	}
+	if err = enforceSavedConfigPasswordPolicy(details); err != nil {
+		return nil, err
+	}
+	return details, nil
+}
+
+// GetSpecificConfigSkipPasswordPolicy is GetSpecificConfig without the password policy check.
+// Use it only in commands that must keep working on servers that break the policy, so users can view and fix them
+// (for example config show, export and edit).
+func GetSpecificConfigSkipPasswordPolicy(serverId string, defaultOrEmpty bool, excludeRefreshableTokens bool) (*ServerDetails, error) {
+	return getSpecificConfig(serverId, defaultOrEmpty, excludeRefreshableTokens)
+}
+
+func getSpecificConfig(serverId string, defaultOrEmpty bool, excludeRefreshableTokens bool) (*ServerDetails, error) {
 	configs, err := GetAllServersConfigs()
 	if err != nil {
 		return nil, err
@@ -125,7 +144,14 @@ func GetDefaultServerConf() (*ServerDetails, error) {
 		return nil, err
 	}
 
-	return GetDefaultConfiguredConf(configurations)
+	details, err := GetDefaultConfiguredConf(configurations)
+	if err != nil {
+		return nil, err
+	}
+	if err = enforceSavedConfigPasswordPolicy(details); err != nil {
+		return nil, err
+	}
+	return details, nil
 }
 
 // Returns the configured server or error if the server id not found

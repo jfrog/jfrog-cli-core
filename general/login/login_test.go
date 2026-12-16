@@ -5,6 +5,7 @@ import (
 
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	utilsTests "github.com/jfrog/jfrog-cli-core/v2/utils/tests"
+	clientLog "github.com/jfrog/jfrog-client-go/utils/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,4 +54,23 @@ func TestRunWithNonExistentServerId(t *testing.T) {
 	lc := NewLoginCommand().SetServerId("non-existent-server")
 	err = lc.Run()
 	assert.ErrorContains(t, err, "non-existent-server")
+}
+
+// Logging in replaces the saved credentials, so it must not check the saved password against the password policy.
+func TestExistingServerLoginSkipsPasswordPolicy(t *testing.T) {
+	cleanUpJfrogHome, err := utilsTests.SetJfrogHome()
+	require.NoError(t, err)
+	defer cleanUpJfrogHome()
+	// An SSH URL stops the login right after the server is read, before any prompt or network call.
+	serverId := "login-saved-password"
+	require.NoError(t, config.SaveServersConf([]*config.ServerDetails{
+		{ServerId: serverId, Url: "ssh://acme.jfrog.io:1339/", User: "admin", Password: "password", IsDefault: true},
+	}))
+
+	stdout, stderr, previousLog := utilsTests.RedirectLogOutputToBuffer()
+	defer clientLog.SetLogger(previousLog)
+	err = existingServerLogin(serverId, nil, false)
+
+	assert.ErrorContains(t, err, "web login cannot be performed via SSH")
+	assert.NotContains(t, stdout.String()+stderr.String(), "--password accepts only a reference token")
 }

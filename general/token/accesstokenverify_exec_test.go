@@ -27,6 +27,9 @@ func TestVerify_Exec_UsageReportingNeverRefreshes(t *testing.T) {
 			_, _ = w.Write([]byte(`{"token_id":"id-1"}`))
 		case "/artifactory/api/system/version":
 			_, _ = w.Write([]byte(`{"version":"6.0.0"}`))
+		case "/access/api/v1/config/shared":
+			assert.Empty(t, r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"token_revocable_expiry_threshold":21600}`))
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusTeapot)

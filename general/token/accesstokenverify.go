@@ -13,6 +13,7 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-client-go/access/services"
 	"github.com/jfrog/jfrog-client-go/auth/accesstoken"
+	"github.com/jfrog/jfrog-client-go/http/httpclient"
 	"github.com/jfrog/jfrog-client-go/utils/errorutils"
 )
 
@@ -45,12 +46,15 @@ type AccessTokenVerifyResult struct {
 	Header  *accesstoken.Header    `json:"header,omitempty"`
 	Payload map[string]interface{} `json:"payload,omitempty"`
 	Types   []TokenType            `json:"types,omitempty"`
+
+	Revocability Revocability `json:"revocability,omitempty"`
 }
 
 type accessClient interface {
 	GetRootCertificate() (string, error)
 	GetArtifactoryVersion() (*services.ArtifactoryVersion, error)
 	GetOwnTokenDetails() (*services.TokenDetails, error)
+	GetSharedConfig() (*services.SharedConfig, error)
 }
 
 type AccessTokenVerifyCommand struct {
@@ -60,6 +64,9 @@ type AccessTokenVerifyCommand struct {
 	result          *AccessTokenVerifyResult
 	now             func() time.Time
 	newAccessClient func(*config.ServerDetails) (accessClient, error)
+	client          accessClient
+	payload         *accesstoken.Payload
+	tokenDetails    ownTokenDetails
 }
 
 func NewAccessTokenVerifyCommand() *AccessTokenVerifyCommand {
@@ -107,19 +114,31 @@ func (c *AccessTokenVerifyCommand) Result() *AccessTokenVerifyResult {
 }
 
 func (c *AccessTokenVerifyCommand) Run() error {
-	c.result = &AccessTokenVerifyResult{}
+	// Revocability stays Unknown when it can't be decided, e.g. when the server rejected the token or couldn't be reached.
+	c.result = &AccessTokenVerifyResult{Revocability: RevocabilityUnknown}
+	c.payload, c.tokenDetails, c.client = nil, ownTokenDetails{}, nil
 	if err := c.verify(); err != nil {
 		c.result.Error = err.Error()
 		c.result.Status = VerifyStatusInvalid
 		var unverified *unverifiedError
 		if errors.As(err, &unverified) {
 			c.result.Status = VerifyStatusUnverified
+			// The server couldn't confirm the token, but it may still answer the revocability calls.
+			c.setRevocability()
 		}
 		return err
 	}
 	c.result.Valid = true
 	c.result.Status = VerifyStatusValid
+	c.setRevocability()
 	return nil
+}
+
+func (c *AccessTokenVerifyCommand) setRevocability() {
+	if c.client == nil || httpclient.IsApiKey(c.token) {
+		return
+	}
+	c.result.Revocability = c.revocability()
 }
 
 type unverifiedError struct {
@@ -157,6 +176,7 @@ func (c *AccessTokenVerifyCommand) verifyJWT() error {
 	c.result.Header = &parsed.Header
 	c.result.Payload = parsed.Claims
 	c.result.Types = IdentifyTokenTypes(parsed.Payload.Scp)
+	c.payload = &parsed.Payload
 	if err = accesstoken.ValidateHeader(parsed.Header); err != nil {
 		return err
 	}
@@ -179,7 +199,8 @@ func (c *AccessTokenVerifyCommand) verifyJWT() error {
 			return err
 		}},
 		serverCheck{call: tokenDetailsCall, run: func() error {
-			_, err := client.GetOwnTokenDetails()
+			details, err := client.GetOwnTokenDetails()
+			c.tokenDetails = newOwnTokenDetails(details, err)
 			return err
 		}},
 	)
@@ -204,6 +225,7 @@ func (c *AccessTokenVerifyCommand) verifyReferenceToken() error {
 
 func (c *AccessTokenVerifyCommand) readTokenDetails(client accessClient) error {
 	details, err := client.GetOwnTokenDetails()
+	c.tokenDetails = newOwnTokenDetails(details, err)
 	if err != nil {
 		return err
 	}
@@ -221,6 +243,7 @@ func (c *AccessTokenVerifyCommand) createAccessClient() (accessClient, error) {
 		return nil, unverified(errorutils.CheckErrorf("no JFrog server with a platform URL is configured; run 'jf config add'"))
 	}
 	client, err := c.newAccessClient(tokenUnderInvestigationDetails(c.serverDetails, c.token))
+	c.client = client
 	return client, unverified(err)
 }
 

@@ -33,7 +33,7 @@ func TestCountLinesInCell(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		actualNumberOfLines := countLinesInCell(test.content, test.maxWidth)
+		actualNumberOfLines := countLinesInCell(test.content, test.maxWidth, false)
 		assert.Equal(t, test.expectedNumberOfLines, actualNumberOfLines)
 	}
 }

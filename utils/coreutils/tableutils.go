@@ -139,10 +139,21 @@ var StyleBorderless = table.Style{
 }
 
 func PrintTable(rows interface{}, title string, emptyTableMessage string, printExtended bool) (err error) {
+	return printTable(rows, title, emptyTableMessage, printExtended, false)
+}
+
+// PrintTableWrapWords works like PrintTable, but a cell that is wider than its column wraps at word boundaries
+// (after a space or a "/") instead of in the middle of a word. A single word that is wider than the column is cut
+// as a last resort. PrintTable keeps its behavior: it breaks a cell at the maximum column width.
+func PrintTableWrapWords(rows interface{}, title string, emptyTableMessage string, printExtended bool) (err error) {
+	return printTable(rows, title, emptyTableMessage, printExtended, true)
+}
+
+func printTable(rows interface{}, title string, emptyTableMessage string, printExtended, wrapWords bool) (err error) {
 	if title != "" {
 		log.Output(title)
 	}
-	tableWriter, err := PrepareTable(rows, emptyTableMessage, printExtended)
+	tableWriter, err := prepareTable(rows, emptyTableMessage, printExtended, wrapWords)
 	if err != nil || tableWriter == nil {
 		return
 	}
@@ -164,6 +175,10 @@ func PrintTable(rows interface{}, title string, emptyTableMessage string, printE
 // Table Writer (table.Writer) - Can be used to adjust style, output mirror, render type, etc.
 // Error if occurred.
 func PrepareTable(rows interface{}, emptyTableMessage string, printExtended bool) (table.Writer, error) {
+	return prepareTable(rows, emptyTableMessage, printExtended, false)
+}
+
+func prepareTable(rows interface{}, emptyTableMessage string, printExtended, wrapWords bool) (table.Writer, error) {
 	tableWriter := table.NewWriter()
 
 	rowsSliceValue := reflect.ValueOf(rows)
@@ -212,6 +227,11 @@ func PrepareTable(rows interface{}, emptyTableMessage string, printExtended bool
 	if err != nil {
 		return nil, err
 	}
+	if wrapWords {
+		for i := range columnConfigs {
+			columnConfigs[i].WidthMaxEnforcer = wrapAtWordBoundaries
+		}
+	}
 	tableWriter.SetColumnConfigs(columnConfigs)
 
 	for i := 0; i < rowsSliceValue.Len(); i++ {
@@ -220,7 +240,7 @@ func PrepareTable(rows interface{}, emptyTableMessage string, printExtended bool
 		for _, fieldProps := range fieldsProperties {
 			currField := currRowValue.Field(fieldProps.index)
 			if len(fieldProps.subfields) > 0 {
-				rowValues = appendEmbeddedTableStrings(rowValues, currField, fieldProps.subfields)
+				rowValues = appendEmbeddedTableStrings(rowValues, currField, fieldProps.subfields, wrapWords)
 			} else {
 				rowValues = append(rowValues, currField.String())
 			}
@@ -344,7 +364,7 @@ func appendEmbeddedTableFields(columnsNames []interface{}, columnConfigs []table
 	return columnsNames, columnConfigs, subfieldsProperties
 }
 
-func appendEmbeddedTableStrings(rowValues []interface{}, fieldValue reflect.Value, subfieldsProperties []subfieldProperties) []interface{} {
+func appendEmbeddedTableStrings(rowValues []interface{}, fieldValue reflect.Value, subfieldsProperties []subfieldProperties, wrapWords bool) []interface{} {
 	sliceLen := fieldValue.Len()
 	numberOfColumns := len(subfieldsProperties)
 	tableStrings := make([]string, numberOfColumns)
@@ -370,7 +390,7 @@ func appendEmbeddedTableStrings(rowValues []interface{}, fieldValue reflect.Valu
 		// Find the highest number of lines in the row
 		for subfieldIndex, subfieldProps := range subfieldsProperties {
 			currCellContent := fieldValue.Index(rowIndex).Field(subfieldProps.index).String()
-			currRowCells[subfieldIndex] = embeddedTableCell{content: currCellContent, numberOfLines: countLinesInCell(currCellContent, subfieldProps.maxWidth)}
+			currRowCells[subfieldIndex] = embeddedTableCell{content: currCellContent, numberOfLines: countLinesInCell(currCellContent, subfieldProps.maxWidth, wrapWords)}
 			if currRowCells[subfieldIndex].numberOfLines > maxNumberOfLines {
 				maxNumberOfLines = currRowCells[subfieldIndex].numberOfLines
 			}
@@ -392,9 +412,12 @@ func appendEmbeddedTableStrings(rowValues []interface{}, fieldValue reflect.Valu
 	return rowValues
 }
 
-func countLinesInCell(content string, maxWidth int) int {
+func countLinesInCell(content string, maxWidth int, wrapWords bool) int {
 	if maxWidth == 0 {
 		return strings.Count(content, "\n") + 1
+	}
+	if wrapWords {
+		return strings.Count(wrapAtWordBoundaries(content, maxWidth), "\n") + 1
 	}
 	lines := strings.Split(content, "\n")
 	numberOfLines := 0

@@ -169,7 +169,8 @@ func (tcmc *TransferConfigMergeCommand) transferEntities(mergeEntities mergeEnti
 		}
 	}
 
-	return tcmc.TransferRepositoriesToTarget(mergeEntities.reposToTransfer, remoteRepositories)
+	// The details of skipped repositories go to the log, and the error stays a single line, as the table output shows it in one cell
+	return commandsUtils.SummarizeSkippedRepositoriesError(tcmc.TransferRepositoriesToTarget(mergeEntities.reposToTransfer, remoteRepositories))
 }
 
 func (tcmc *TransferConfigMergeCommand) mergeProjects(conflicts *[]Conflict) (projectsToTransfer []accessServices.Project, err error) {

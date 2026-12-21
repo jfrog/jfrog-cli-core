@@ -144,3 +144,36 @@ func TestRestartExploringResetsTotals(t *testing.T) {
 		assert.EqualValues(t, 3, node.filesCount)
 	}
 }
+
+// Resume path: load a snapshot holding one completed directory and one unfinished directory with saved totals,
+// re-scan the unfinished one, complete it, and expect the totals to count its files once.
+func TestResumeFromSnapshotDoesNotDoubleCountTotals(t *testing.T) {
+	wrapper := &NodeExportWrapper{
+		Name: "root",
+		Children: []*NodeExportWrapper{
+			{Name: "done", Completed: true, TotalFilesCount: 5, TotalFilesSize: 50},
+			{Name: "unfinished", TotalFilesCount: 3, TotalFilesSize: 30},
+		},
+	}
+	root := wrapper.convertToNode()
+	children, err := root.GetChildren()
+	assert.NoError(t, err)
+	assert.Len(t, children, 2)
+	done, unfinished := children[0], children[1]
+
+	// The transfer restarts exploring the unfinished directory and finds the same 3 files again.
+	assert.NoError(t, unfinished.RestartExploring())
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, unfinished.IncrementFilesCount(10))
+	}
+	assert.NoError(t, unfinished.MarkDoneExploring())
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, unfinished.DecrementFilesCount())
+	}
+	checkCompleted(t, true, done, unfinished)
+
+	totalFilesCount, totalFilesSize, err := root.CalculateTransferredFilesAndSize()
+	assert.NoError(t, err)
+	assert.EqualValues(t, 8, totalFilesCount)
+	assert.EqualValues(t, 80, totalFilesSize)
+}

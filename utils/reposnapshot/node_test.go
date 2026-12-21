@@ -125,3 +125,22 @@ func TestCheckCompletedWhileChildIsBeingFilled(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// Restarting a node's exploration must not keep the totals loaded from the snapshot,
+// because the re-scan adds every file again. Otherwise each restart inflates the totals.
+func TestRestartExploringResetsTotals(t *testing.T) {
+	node := CreateNewNode("dir", nil)
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, node.IncrementFilesCount(10))
+	}
+
+	for restart := 0; restart < 3; restart++ {
+		assert.NoError(t, node.RestartExploring())
+		for i := 0; i < 3; i++ {
+			assert.NoError(t, node.IncrementFilesCount(10))
+		}
+		assert.EqualValues(t, 3, node.totalFilesCount)
+		assert.EqualValues(t, 30, node.totalFilesSize)
+		assert.EqualValues(t, 3, node.filesCount)
+	}
+}

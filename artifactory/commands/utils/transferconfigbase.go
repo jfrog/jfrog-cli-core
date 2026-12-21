@@ -1,9 +1,11 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/jfrog/gofrog/datastructures"
@@ -24,6 +26,12 @@ const (
 	MinJFrogProjectsArtifactoryVersion = "7.0.0"
 	defaultAdminUsername               = "admin"
 	defaultAdminPassword               = "password"
+	// The message of Artifactory when it refuses to create a remote repository because it blocks its URL, such as an internal or
+	// private address on JFrog SaaS (RemoteReposConfigInterceptor). The response is 400, with the body
+	// {"errors":[{"status":400,"message":"Found a remote repository(ies) containing blacklisted URLs"}]}.
+	blockedRemoteUrlMessage = "Found a remote repository(ies) containing blacklisted URLs"
+	// The token scope that the native config transfer API requires, when the target is set to require it
+	nativeConfigTransferTokenScope = "system:config-transfer:x" // #nosec G101 -- a token scope name, not a credential
 )
 
 type TransferConfigBase struct {
@@ -149,11 +157,25 @@ func (tcb *TransferConfigBase) DeactivateKeyEncryption() (reactivateKeyEncryptio
 // Transfer all repositories to the target Artifactory server
 // reposToTransfer - Map between a repository type to the list of repository names
 // remoteRepositories - Remote repositories params, we get the remote repository params in an earlier stage after decryption
+// A remote repository that the target refuses to create because it blocks its URL is skipped, and the transfer continues.
+// The virtual repositories are then created without their references to it. If any repository was skipped, a *SkippedRepositoriesError
+// is returned, also when the transfer stopped on another error later on (joined with that error).
 func (tcb *TransferConfigBase) TransferRepositoriesToTarget(reposToTransfer map[utils.RepoType][]services.RepositoryDetails, remoteRepositories []interface{}) (err error) {
+	skipped := &SkippedRepositoriesError{}
+	defer func() {
+		if len(skipped.skippedRemotes) > 0 {
+			err = errors.Join(err, errorutils.CheckError(skipped))
+		}
+	}()
 	// Transfer remote repositories
 	for i, remoteRepositoryName := range reposToTransfer[utils.Remote] {
 		if err = tcb.createRepositoryAndAssignToProject(remoteRepositories[i], remoteRepositoryName); err != nil {
-			return
+			if !isBlockedRemoteUrlError(err) {
+				return
+			}
+			log.Warn(fmt.Sprintf("Skipping the remote repository '%s': the target Artifactory refused to create it, because it blocks its URL.", remoteRepositoryName.Key))
+			skipped.skippedRemotes = append(skipped.skippedRemotes, remoteRepositoryName.Key)
+			err = nil
 		}
 	}
 	// Transfer local, federated and unknown repositories.
@@ -169,7 +191,157 @@ func (tcb *TransferConfigBase) TransferRepositoriesToTarget(reposToTransfer map[
 	if len(reposToTransfer[utils.Virtual]) == 0 {
 		return
 	}
-	return tcb.transferVirtualRepositoriesToTarget(reposToTransfer[utils.Virtual])
+	skipped.virtuals, err = tcb.transferVirtualRepositoriesToTarget(reposToTransfer[utils.Virtual], skipped.skippedRemotes)
+	return
+}
+
+// Returns true if the error is the refusal of the target Artifactory to create a remote repository because it blocks its URL.
+// Narrow on purpose: any other error, including another 400, must stop the transfer.
+func isBlockedRemoteUrlError(err error) bool {
+	var responseErr *errorutils.HttpResponseError
+	return errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusBadRequest &&
+		bytes.Contains(responseErr.Body, []byte(blockedRemoteUrlMessage))
+}
+
+// The references to the skipped repositories that were removed from a virtual repository
+type virtualReferencesRemoved struct {
+	virtualKey     string
+	removedMembers []string
+	// The external dependencies remote repository (npm, bower), if it was removed
+	removedExternalDependenciesRemote string
+}
+
+func (v virtualReferencesRemoved) String() string {
+	var removed []string
+	if len(v.removedMembers) > 0 {
+		removed = append(removed, "without "+strings.Join(v.removedMembers, ", "))
+	}
+	if v.removedExternalDependenciesRemote != "" {
+		removed = append(removed, "without its external dependencies remote repository "+v.removedExternalDependenciesRemote)
+	}
+	return fmt.Sprintf("%s (%s)", v.virtualKey, strings.Join(removed, "; "))
+}
+
+// The outcome of the transfer of the virtual repositories
+type virtualsReport struct {
+	// The virtual repositories that were completed without their references to the skipped repositories
+	changed []virtualReferencesRemoved
+	// The virtual repositories that were created, but not completed with their members, because the transfer stopped
+	withoutMembers []string
+}
+
+// SkippedRepositoriesError is the error of a transfer that skipped remote repositories, because the target blocks their URLs.
+// The other repositories were transferred.
+type SkippedRepositoriesError struct {
+	skippedRemotes []string
+	virtuals       virtualsReport
+}
+
+func (e *SkippedRepositoriesError) Error() string {
+	pick := e.pickByCount
+	message := fmt.Sprintf("the target Artifactory refused to create %d remote %s, because it blocks %s "+
+		"(the target blocks internal or private URLs, for example on JFrog SaaS). %s skipped: %s.",
+		len(e.skippedRemotes), pick("repository", "repositories"), pick("its URL", "their URLs"),
+		pick("This repository was", "These repositories were"), strings.Join(e.skippedRemotes, ", "))
+	if len(e.virtuals.changed) > 0 {
+		changed := make([]string, 0, len(e.virtuals.changed))
+		for _, virtual := range e.virtuals.changed {
+			changed = append(changed, virtual.String())
+		}
+		message += fmt.Sprintf("\nThese virtual repositories were created without their references to the skipped %s: %s.",
+			pick("repository", "repositories"), strings.Join(changed, ", "))
+	}
+	if len(e.virtuals.withoutMembers) > 0 {
+		message += fmt.Sprintf("\nThese virtual repositories were created, but their members were not added, because the transfer stopped: %s. "+
+			"Add their members on the target Artifactory, or delete them before you run this command again: "+
+			"the command skips the repositories that already exist on the target.",
+			strings.Join(e.virtuals.withoutMembers, ", "))
+	}
+	message += fmt.Sprintf("\nThe 'jf rt transfer-files' command will not transfer the skipped %s. ", pick("repository", "repositories"))
+	message += fmt.Sprintf("To transfer %s, create %s on the target Artifactory with a URL that it allows", pick("it", "them"), pick("it", "them"))
+	if len(e.virtuals.changed) > 0 {
+		message += fmt.Sprintf(", and add %s back to the virtual repositories listed above", pick("it", "them"))
+	}
+	message += fmt.Sprintf(". Alternatively, exclude %s with --exclude-repos the next time you run this command. "+
+		"This works only if no included virtual repository has %s as a member or as its external dependencies remote repository: "+
+		"otherwise exclude that virtual repository too, "+
+		"or first create the remote %s on the target with a URL that it allows.",
+		pick("it", "them"), pick("it", "them"), pick("repository", "repositories"))
+	return message
+}
+
+// Summary returns the error in a single line, for outputs that show it in one place, such as a table cell
+func (e *SkippedRepositoriesError) Summary() string {
+	return fmt.Sprintf("the target Artifactory refused to create %d remote %s, because it blocks %s: %s. See the warning in the log for the details.",
+		len(e.skippedRemotes), e.pickByCount("repository", "repositories"), e.pickByCount("its URL", "their URLs"), strings.Join(e.skippedRemotes, ", "))
+}
+
+func (e *SkippedRepositoriesError) pickByCount(singular, plural string) string {
+	if len(e.skippedRemotes) == 1 {
+		return singular
+	}
+	return plural
+}
+
+// SummarizeSkippedRepositoriesError logs the details of a *SkippedRepositoriesError in the error, and returns the error with
+// its single line summary instead. Any other error is returned as is.
+func SummarizeSkippedRepositoriesError(err error) error {
+	var skippedErr *SkippedRepositoriesError
+	if !errors.As(err, &skippedErr) {
+		return err
+	}
+	log.Warn(skippedErr.Error())
+	summary := errors.New(skippedErr.Summary())
+	joined, isJoined := err.(interface{ Unwrap() []error })
+	if !isJoined {
+		return summary
+	}
+	errs := joined.Unwrap()
+	summarized := make([]error, 0, len(errs))
+	for _, joinedErr := range errs {
+		if joinedErr == error(skippedErr) {
+			joinedErr = summary
+		}
+		summarized = append(summarized, joinedErr)
+	}
+	return errors.Join(summarized...)
+}
+
+// The name of the reference of a virtual repository to its external dependencies remote repository (npm, bower)
+const externalDependenciesRemoteRepoParam = "externalDependenciesRemoteRepo"
+
+// Removes the references to the skipped repositories from the params of a virtual repository: its members, and its external
+// dependencies remote repository, which Artifactory requires to exist when the virtual repository is created or updated.
+// The default deployment repository is not checked: it is always a local or federated repository, and only remote repositories are skipped.
+// Returns the virtual repository params, and the removed references, or nil if none was removed.
+func removeSkippedVirtualReferences(virtualKey string, virtualParams interface{}, skippedRepos []string) (interface{}, *virtualReferencesRemoved, error) {
+	if len(skippedRepos) == 0 {
+		return virtualParams, nil, nil
+	}
+	virtualParamsMap, err := InterfaceToMap(virtualParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	removed := virtualReferencesRemoved{virtualKey: virtualKey}
+	if members, ok := virtualParamsMap["repositories"].([]interface{}); ok {
+		keptMembers := make([]interface{}, 0, len(members))
+		for _, member := range members {
+			if memberKey, isString := member.(string); isString && slices.Contains(skippedRepos, memberKey) {
+				removed.removedMembers = append(removed.removedMembers, memberKey)
+				continue
+			}
+			keptMembers = append(keptMembers, member)
+		}
+		virtualParamsMap["repositories"] = keptMembers
+	}
+	if externalRemote, ok := virtualParamsMap[externalDependenciesRemoteRepoParam].(string); ok && slices.Contains(skippedRepos, externalRemote) {
+		delete(virtualParamsMap, externalDependenciesRemoteRepoParam)
+		removed.removedExternalDependenciesRemote = externalRemote
+	}
+	if len(removed.removedMembers) == 0 && removed.removedExternalDependenciesRemote == "" {
+		return virtualParams, nil, nil
+	}
+	return virtualParamsMap, &removed, nil
 }
 
 // Get a set of all repositories in the target Artifactory server.
@@ -208,47 +380,77 @@ func (tcb *TransferConfigBase) transferSpecificRepositoriesToTarget(reposToTrans
 
 // Transfer virtual repositories
 // reposToTransfer - Repositories names to transfer
-func (tcb *TransferConfigBase) transferVirtualRepositoriesToTarget(reposToTransfer []services.RepositoryDetails) (err error) {
+// skippedRepos    - Repositories that were not created on the target. The references of the virtual repositories to them are removed.
+// Returns the virtual repositories whose references were removed, and those left without members if the transfer stopped.
+func (tcb *TransferConfigBase) transferVirtualRepositoriesToTarget(reposToTransfer []services.RepositoryDetails, skippedRepos []string) (report virtualsReport, err error) {
 	allReposParams := make(map[string]interface{})
-	var singleRepoParamsMap map[string]interface{}
-	var singleRepoParams interface{}
+	removedReferences := make(map[string]virtualReferencesRemoved)
+	var created []string
+	updated := datastructures.MakeSet[string]()
+	defer func() {
+		for _, repoKey := range created {
+			if !updated.Exists(repoKey) {
+				report.withoutMembers = append(report.withoutMembers, repoKey)
+			} else if removed, exists := removedReferences[repoKey]; exists {
+				report.changed = append(report.changed, removed)
+			}
+		}
+	}()
 	// Step 1 - Get and create all virtual repositories with the included repositories removed
 	for _, repoToTransfer := range reposToTransfer {
 		// Get repository params
+		var singleRepoParams interface{}
 		if err = tcb.SourceArtifactoryManager.GetRepository(repoToTransfer.Key, &singleRepoParams); err != nil {
 			return
 		}
+		// Remove the references to the skipped repositories, from both the creation and the update
+		var removed *virtualReferencesRemoved
+		if singleRepoParams, removed, err = removeSkippedVirtualReferences(repoToTransfer.Key, singleRepoParams, skippedRepos); err != nil {
+			return
+		}
 		allReposParams[repoToTransfer.Key] = singleRepoParams
-		singleRepoParamsMap, err = InterfaceToMap(singleRepoParams)
-		if err != nil {
+		var singleRepoParamsMap map[string]interface{}
+		if singleRepoParamsMap, err = InterfaceToMap(singleRepoParams); err != nil {
 			return
 		}
 
-		// Create virtual repository without included repositories and default deployment repo
-		repositories := singleRepoParamsMap["repositories"]
+		// Create virtual repository without included repositories and default deployment repo, which may not exist yet
 		delete(singleRepoParamsMap, "repositories")
-		defaultDeploymentRepo := singleRepoParamsMap["defaultDeploymentRepo"]
 		delete(singleRepoParamsMap, "defaultDeploymentRepo")
 		if err = tcb.createRepositoryAndAssignToProject(singleRepoParamsMap, repoToTransfer); err != nil {
 			return
 		}
-
-		// Restore included repositories and default deployment repo to set them later on
-		if repositories != nil {
-			singleRepoParamsMap["repositories"] = repositories
-		}
-		if defaultDeploymentRepo != nil {
-			singleRepoParamsMap["defaultDeploymentRepo"] = defaultDeploymentRepo
+		created = append(created, repoToTransfer.Key)
+		// Logged once the virtual repository exists, so that the log names only virtual repositories that were created
+		if removed != nil {
+			logRemovedVirtualReferences(*removed)
+			removedReferences[repoToTransfer.Key] = *removed
 		}
 	}
 
 	// Step 2 - Update all virtual repositories with the included repositories
-	for repoKey, repoParams := range allReposParams {
-		if err = tcb.TargetArtifactoryManager.UpdateRepositoryWithParams(repoParams, repoKey); err != nil {
+	for _, repoToTransfer := range reposToTransfer {
+		if err = tcb.TargetArtifactoryManager.UpdateRepositoryWithParams(allReposParams[repoToTransfer.Key], repoToTransfer.Key); err != nil {
 			return
 		}
+		updated.Add(repoToTransfer.Key)
 	}
 	return
+}
+
+func logRemovedVirtualReferences(removed virtualReferencesRemoved) {
+	if len(removed.removedMembers) > 0 {
+		noun := "repository"
+		if len(removed.removedMembers) > 1 {
+			noun = "repositories"
+		}
+		log.Warn(fmt.Sprintf("Removing the skipped %s %s from the members of the virtual repository '%s'.",
+			noun, strings.Join(removed.removedMembers, ", "), removed.virtualKey))
+	}
+	if removed.removedExternalDependenciesRemote != "" {
+		log.Warn(fmt.Sprintf("Removing the skipped repository %s from the external dependencies remote repository of the virtual repository '%s'.",
+			removed.removedExternalDependenciesRemote, removed.virtualKey))
+	}
 }
 
 // Get all remote repositories. This method must run after disabling Artifactory key encryption.
@@ -263,6 +465,16 @@ func (tcb *TransferConfigBase) GetAllRemoteRepositories(remoteRepositoryNames []
 		remoteRepositories = append(remoteRepositories, repoDetails)
 	}
 	return remoteRepositories, nil
+}
+
+// AddNativeConfigTransferForbiddenHint adds a hint to the error of a native config transfer request that the target rejected with 403.
+// The server sends the cause in the reason phrase only, which HTTP/2 drops, so it cannot be told: not a SaaS target, config transfer
+// not enabled, system import disabled (import only), not an admin, or a token without the required scope. There is no automatic fallback to the plugin: it would hide these causes.
+func AddNativeConfigTransferForbiddenHint(err error) error {
+	return errorutils.CheckError(fmt.Errorf("%w\nHint: the target Artifactory refused the native config transfer API. "+
+		"The native API works only on JFrog SaaS targets with config transfer enabled in MyJFrog (and, for the import, with system import enabled on the target), "+
+		"and requires an admin access token (with the %s scope, if the target requires it). "+
+		"To use the config-import plugin instead, run the command again with --config-transfer-method=plugin", err, nativeConfigTransferTokenScope))
 }
 
 func CreateArtifactoryClientDetails(serviceManager artifactory.ArtifactoryServicesManager) (*httputils.HttpClientDetails, error) {

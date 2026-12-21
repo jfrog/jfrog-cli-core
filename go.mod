@@ -14,7 +14,7 @@ require (
 	github.com/gookit/color v1.6.1
 	github.com/jedib0t/go-pretty/v6 v6.8.3
 	github.com/jfrog/build-info-go v1.13.1-0.20261119035914-0b17e15171f8
-	github.com/jfrog/gofrog v1.7.7
+	github.com/jfrog/gofrog v1.7.8
 	github.com/jfrog/jfrog-client-go v1.55.1-0.20261201094025-f76c665c8a45
 	github.com/magiconair/properties v1.18.11
 	github.com/manifoldco/promptui v0.9.0
@@ -55,7 +55,7 @@ require (
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99 // indirect
-	github.com/jfrog/archiver/v3 v3.6.5 // indirect
+	github.com/jfrog/archiver/v3 v3.6.6 // indirect
 	github.com/kevinburke/ssh_config v1.6.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect

@@ -2,7 +2,6 @@ package login
 
 import (
 	"fmt"
-	"github.com/jfrog/jfrog-cli-core/v2/common/commands"
 	"github.com/jfrog/jfrog-cli-core/v2/general"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/ioutils"
@@ -103,7 +102,9 @@ func selectedNewServer(disableTokenRefresh *bool, legacy bool) error {
 // When a user chose to log in to an existing server,
 // we run a config process while keeping all his current server details except credentials.
 func existingServerLogin(serverId string, disableTokenRefresh *bool, legacy bool) error {
-	serverDetails, err := commands.GetConfig(serverId, true)
+	// Logging in replaces the saved credentials, so it must work whatever the password policy says: users fix
+	// a server that is saved with a password this way.
+	serverDetails, err := config.GetSpecificConfigSkipPasswordPolicy(serverId, true, true)
 	if err != nil {
 		return err
 	}

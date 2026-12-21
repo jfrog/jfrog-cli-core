@@ -3,7 +3,10 @@ package commands
 import (
 	"encoding/json"
 	"github.com/jfrog/jfrog-cli-core/v2/general/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/jfrog/jfrog-cli-core/v2/common/tests"
@@ -13,6 +16,7 @@ import (
 	"github.com/jfrog/jfrog-cli-core/v2/utils/config"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/log"
+	clientLog "github.com/jfrog/jfrog-client-go/utils/log"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -31,8 +35,10 @@ func TestBasicAuth(t *testing.T) {
 	inputDetails := tests.CreateTestServerDetails()
 	inputDetails.User = "admin"
 	inputDetails.Password = "password"
-
 	configAndTest(t, inputDetails, false)
+
+	// Interactive mode stops on a password (TestInteractiveConfigStopsOnPassword), so it uses a reference token.
+	inputDetails.Password = testReferenceToken
 	configAndTest(t, inputDetails, true)
 }
 
@@ -49,7 +55,8 @@ func TestUsernameSavedLowercase(t *testing.T) {
 func TestDefaultServerId(t *testing.T) {
 	inputDetails := tests.CreateTestServerDetails()
 	inputDetails.User = "admin"
-	inputDetails.Password = "password"
+	// Interactive mode stops on a password, so the test uses a reference token.
+	inputDetails.Password = testReferenceToken
 	// Remove server ID to verify the default one will be applied in non-interactive execution.
 	inputDetails.ServerId = ""
 
@@ -116,7 +123,8 @@ func TestArtifactoryRefreshToken(t *testing.T) {
 	// Import after tokens were generated.
 	inputDetails := tests.CreateTestServerDetails()
 	inputDetails.User = "admin"
-	inputDetails.Password = "password"
+	// Interactive mode stops on a password, so the test uses a reference token.
+	inputDetails.Password = testReferenceToken
 	inputDetails.AccessToken = "accessToken"
 	inputDetails.ArtifactoryRefreshToken = "refreshToken"
 
@@ -141,7 +149,8 @@ func TestUrls(t *testing.T) {
 
 func testUrls(t *testing.T, interactive bool) {
 	inputDetails := config.ServerDetails{
-		Url: "http://localhost:8080", User: "admin", Password: "password",
+		// Interactive mode stops on a password, so the test uses a reference token.
+		Url: "http://localhost:8080", User: "admin", Password: testReferenceToken,
 		ServerId: testServerId, ClientCertPath: "test/cert/path", ClientCertKeyPath: "test/cert/key/path",
 		IsDefault: false}
 
@@ -294,7 +303,8 @@ func TestKeyEncryption(t *testing.T) {
 	}()
 	inputDetails := tests.CreateTestServerDetails()
 	inputDetails.User = "admin"
-	inputDetails.Password = "password"
+	// Interactive mode stops on a password, so the test uses a reference token.
+	inputDetails.Password = testReferenceToken
 
 	configAndTest(t, inputDetails, true)
 	configAndTest(t, inputDetails, false)
@@ -446,4 +456,181 @@ func configStructToString(t *testing.T, artConfig *config.ServerDetails) string 
 	marshaledStruct, err := json.Marshal(*artConfig) // #nosec G117 -- test helper
 	assert.NoError(t, err)
 	return string(marshaledStruct)
+}
+
+// Username and password stay in the interactive menu: the password is checked by config.EnforcePasswordPolicy,
+// the same as --password, so only a reference token is accepted without a warning.
+func TestInteractiveAuthMethodsIncludeBasicAuth(t *testing.T) {
+	assert.Equal(t, []AuthenticationMethod{AccessToken, WebLogin, BasicAuth, MTLS}, getInteractiveAuthMethods())
+}
+
+func TestAccessTokenOptionMentionsReferenceToken(t *testing.T) {
+	// Reference tokens used to be entered through the "Username and Password / Reference token" option,
+	// which is no longer offered interactively. They are entered through the access token option instead.
+	assert.Contains(t, string(AccessToken), "Reference Token")
+}
+
+var testReferenceToken = utilsTests.DummyReferenceToken()
+
+const expectedDeprecationWarning = utilsTests.ExpectedDeprecationWarning
+
+func TestConfigWarnsWhenPasswordIsNotReferenceToken(t *testing.T) {
+	testCases := []struct {
+		name        string
+		user        string
+		password    string
+		accessToken string
+		interactive bool
+		expectWarn  bool
+	}{
+		{name: "password", user: "admin", password: "password", expectWarn: true},
+		{name: "access token in the password field", user: "admin", password: "eyJ2ZXIiOiIyIn0.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl", expectWarn: true}, // #nosec G101 -- dummy token for tests.
+		{name: "reference token in the password field", user: "admin", password: testReferenceToken, expectWarn: false},
+		{name: "reference token in the password field, interactive", user: "admin", password: testReferenceToken, interactive: true, expectWarn: false},
+		{name: "access token", accessToken: "accessToken", expectWarn: false},
+		{name: "username only", user: "admin", expectWarn: false},
+		{name: "no credentials", expectWarn: false},
+	}
+	for i, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			// The warning is logged once per server ID, so each case uses its own server.
+			serverId := utilsTests.UniqueServerId("password-policy-" + strconv.Itoa(i))
+			inputDetails := tests.CreateTestServerDetails()
+			inputDetails.User = testCase.user
+			inputDetails.Password = testCase.password
+			inputDetails.AccessToken = testCase.accessToken
+
+			stdout, stderr, previousLog := utilsTests.RedirectLogOutputToBuffer()
+			doConfig(t, serverId, inputDetails, false, testCase.interactive, false)
+			clientLog.SetLogger(previousLog)
+			defer deleteServer(t, serverId)
+
+			// The warning is a log line: it goes to stderr and never to the command output.
+			assert.NotContains(t, stdout.String(), expectedDeprecationWarning)
+			if testCase.expectWarn {
+				assert.Contains(t, stderr.String(), expectedDeprecationWarning)
+				assert.Contains(t, stderr.String(), "Server ID '"+serverId+"'", "the warning should name the server")
+			} else {
+				assert.NotContains(t, stderr.String(), expectedDeprecationWarning)
+			}
+			// Under the warn policy the server is still saved with the given password.
+			savedDetails, err := config.GetSpecificConfigSkipPasswordPolicy(serverId, false, false)
+			assert.NoError(t, err)
+			assert.Equal(t, testCase.password, savedDetails.Password)
+		})
+	}
+}
+
+// In interactive mode a password stops 'jf config add' before anything is saved or sent to the server.
+func TestInteractiveConfigStopsOnPassword(t *testing.T) {
+	testCases := []struct {
+		name     string
+		password string
+	}{
+		{name: "password", password: "password"},
+		{name: "access token in the password field", password: "eyJ2ZXIiOiIyIn0.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl"}, // #nosec G101 -- dummy token for tests.
+	}
+	for i, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			serverId := utilsTests.UniqueServerId("interactive-password-" + strconv.Itoa(i))
+			inputDetails := tests.CreateTestServerDetails()
+			inputDetails.User = "admin"
+			inputDetails.Password = testCase.password
+
+			stdout, stderr, previousLog := utilsTests.RedirectLogOutputToBuffer()
+			configCmd := NewConfigCommand(AddOrEdit, serverId).SetDetails(inputDetails).SetInteractive(true)
+			configCmd.disablePrompts = true
+			err := configCmd.Run()
+			clientLog.SetLogger(previousLog)
+
+			assert.EqualError(t, err, "Server ID '"+serverId+"': "+utilsTests.ExpectedUnsupportedError)
+			assert.NotContains(t, stdout.String()+stderr.String(), expectedDeprecationWarning, "interactive mode stops, it does not warn")
+			_, err = config.GetSpecificConfigSkipPasswordPolicy(serverId, false, false)
+			assert.EqualError(t, err, "Server ID '"+serverId+"' does not exist.", "the server should not be saved")
+		})
+	}
+}
+
+func TestConfigCommandsWarnForPasswordServer(t *testing.T) {
+	testCases := []struct {
+		name       string
+		password   string
+		run        func(serverId string) error
+		expectWarn bool
+	}{
+		{name: "show password server", password: "password", run: ShowConfig, expectWarn: true},
+		{name: "show reference token server", password: testReferenceToken, run: ShowConfig, expectWarn: false},
+		{name: "use password server", password: "password", run: func(serverId string) error { return NewConfigCommand(Use, serverId).Run() }, expectWarn: true},
+		{name: "use reference token server", password: testReferenceToken, run: func(serverId string) error { return NewConfigCommand(Use, serverId).Run() }, expectWarn: false},
+		{name: "export password server", password: "password", run: Export, expectWarn: true},
+		{name: "export reference token server", password: testReferenceToken, run: Export, expectWarn: false},
+		{name: "get password server", password: "password", run: func(serverId string) error { _, err := GetConfig(serverId, false); return err }, expectWarn: true},
+		{name: "get reference token server", password: testReferenceToken, run: func(serverId string) error { _, err := GetConfig(serverId, false); return err }, expectWarn: false},
+	}
+	for i, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			// The warning is logged once per server ID, so each case uses its own server.
+			serverId := utilsTests.UniqueServerId("saved-password-policy-" + strconv.Itoa(i))
+			serverDetails := tests.CreateTestServerDetails()
+			serverDetails.User = "admin"
+			serverDetails.Password = testCase.password
+			// Saved directly, so that the check made by 'config add' does not use up the warning.
+			assert.NoError(t, saveTestServer(serverId, serverDetails))
+			defer deleteServer(t, serverId)
+
+			stdout, stderr, previousLog := utilsTests.RedirectLogOutputToBuffer()
+			defer clientLog.SetLogger(previousLog)
+			assert.NoError(t, testCase.run(serverId))
+
+			// show and export print to the command output, which scripts parse: the warning must stay on stderr.
+			assert.NotContains(t, stdout.String(), expectedDeprecationWarning)
+			if testCase.expectWarn {
+				assert.Contains(t, stderr.String(), expectedDeprecationWarning)
+				assert.Contains(t, stderr.String(), "Server ID '"+serverId+"'")
+			} else {
+				assert.NotContains(t, stderr.String(), expectedDeprecationWarning)
+			}
+		})
+	}
+}
+
+// With encPassword, 'config add' saves what Artifactory's encryptedPassword returns. For a reference token that is
+// the same token (checked on JFrog Cloud), so the saved server still passes the password policy.
+func TestConfigWithEncryptedReferenceToken(t *testing.T) {
+	encryptRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/artifactory/api/security/encryptedPassword" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		encryptRequests++
+		_, password, _ := r.BasicAuth()
+		// Like Artifactory for a reference token, the test server returns the value it was given.
+		_, _ = w.Write([]byte(password)) // #nosec G705 -- a test server that answers a dummy token as plain text.
+	}))
+	defer server.Close()
+
+	serverId := utilsTests.UniqueServerId("encrypted-reference-token")
+	inputDetails := &config.ServerDetails{Url: server.URL + "/", User: "admin", Password: testReferenceToken}
+	stdout, stderr, previousLog := utilsTests.RedirectLogOutputToBuffer()
+	defer clientLog.SetLogger(previousLog)
+	configCmd := NewConfigCommand(AddOrEdit, serverId).SetDetails(inputDetails).SetUseBasicAuthOnly(true).
+		SetInteractive(false).SetEncPassword(true)
+	assert.NoError(t, configCmd.Run())
+	defer deleteServer(t, serverId)
+	assert.Equal(t, 1, encryptRequests, "config add should ask Artifactory to encrypt the password")
+
+	savedDetails, err := config.GetSpecificConfig(serverId, false, false)
+	assert.NoError(t, err)
+	assert.Equal(t, testReferenceToken, savedDetails.Password)
+	assert.NotContains(t, stdout.String()+stderr.String(), expectedDeprecationWarning)
+}
+
+func saveTestServer(serverId string, serverDetails *config.ServerDetails) error {
+	configurations, err := config.GetAllServersConfigs()
+	if err != nil {
+		return err
+	}
+	serverDetails.ServerId = serverId
+	return config.SaveServersConf(append(configurations, serverDetails))
 }

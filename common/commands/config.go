@@ -37,10 +37,12 @@ const (
 type AuthenticationMethod string
 
 const (
-	AccessToken AuthenticationMethod = "Access Token"
-	BasicAuth   AuthenticationMethod = "Username and Password / Reference token"
-	MTLS        AuthenticationMethod = "Mutual TLS"
-	WebLogin    AuthenticationMethod = "Web Login"
+	AccessToken AuthenticationMethod = "Access Token / Reference Token" // #nosec G101 -- a menu label, not a credential.
+	// The password may hold only a reference token. Anything else there is handled by config.EnforcePasswordPolicy,
+	// whether it was typed in the interactive menu or given in --password.
+	BasicAuth AuthenticationMethod = "Username and Password / Reference token"
+	MTLS      AuthenticationMethod = "Mutual TLS"
+	WebLogin  AuthenticationMethod = "Web Login"
 	// Currently supported only non-interactively.
 	OIDC AuthenticationMethod = "OIDC"
 )
@@ -184,6 +186,16 @@ func (cc *ConfigCommand) config() error {
 		return err
 	}
 	if err = cc.assertUrlsSafe(); err != nil {
+		return err
+	}
+	// Check the password as the user gave it: once encrypted by Artifactory, it no longer looks like what was given.
+	// Interactive mode stops on a password. Non-interactive mode (such as a new CI node) warns and goes on.
+	if cc.interactive {
+		err = config.EnforceInteractivePasswordPolicy(cc.details.ServerId, cc.details.Password)
+	} else {
+		err = config.EnforcePasswordPolicy(config.FromFlag, cc.details.ServerId, cc.details.Password)
+	}
+	if err != nil {
 		return err
 	}
 	if err = cc.encPasswordIfNeeded(); err != nil {
@@ -435,14 +447,8 @@ func (cc *ConfigCommand) promptAuthMethods() (selectedMethod AuthenticationMetho
 	}
 
 	var selected string
-	authMethods := []AuthenticationMethod{
-		AccessToken,
-		WebLogin,
-		BasicAuth,
-		MTLS,
-	}
 	var selectableItems []ioutils.PromptItem
-	for _, curMethod := range authMethods {
+	for _, curMethod := range getInteractiveAuthMethods() {
 		selectableItems = append(selectableItems, ioutils.PromptItem{Option: string(curMethod), TargetValue: &selected})
 	}
 	err = ioutils.SelectString(selectableItems, "Select one of the following authentication methods:", false, func(item ioutils.PromptItem) {
@@ -450,6 +456,16 @@ func (cc *ConfigCommand) promptAuthMethods() (selectedMethod AuthenticationMetho
 		selectedMethod = AuthenticationMethod(*item.TargetValue)
 	})
 	return
+}
+
+// getInteractiveAuthMethods returns the authentication methods offered in the interactive menu.
+func getInteractiveAuthMethods() []AuthenticationMethod {
+	return []AuthenticationMethod{
+		AccessToken,
+		WebLogin,
+		BasicAuth,
+		MTLS,
+	}
 }
 
 func (cc *ConfigCommand) promptUrls(disallowUsingSavedPassword *bool) error {
@@ -474,6 +490,7 @@ func (cc *ConfigCommand) promptForCredentials(disallowUsingSavedPassword bool) (
 	}
 	switch authMethod {
 	case BasicAuth:
+		// config() checks the password with config.EnforcePasswordPolicy after this prompt.
 		return ioutils.ReadCredentialsFromConsole(cc.details, cc.defaultDetails, disallowUsingSavedPassword)
 	case AccessToken:
 		return cc.promptForAccessToken()
@@ -584,7 +601,8 @@ func getSshKeyPath(details *config.ServerDetails) error {
 func ShowConfig(serverName string) error {
 	var configuration []*config.ServerDetails
 	if serverName != "" {
-		singleConfig, err := config.GetSpecificConfig(serverName, true, false)
+		// Showing a server must work whatever the password policy says, so users can see what to fix.
+		singleConfig, err := config.GetSpecificConfigSkipPasswordPolicy(serverName, true, false)
 		if err != nil {
 			return err
 		}
@@ -597,6 +615,9 @@ func ShowConfig(serverName string) error {
 		}
 	}
 	printConfigs(configuration)
+	for _, serverDetails := range configuration {
+		config.WarnIfPasswordPolicyViolated(serverDetails)
+	}
 	return nil
 }
 
@@ -641,7 +662,8 @@ func Import(configTokenString string) (err error) {
 }
 
 func Export(serverName string) error {
-	serverDetails, err := config.GetSpecificConfig(serverName, true, false)
+	// Exporting must work whatever the password policy says, so users can move or fix their servers.
+	serverDetails, err := config.GetSpecificConfigSkipPasswordPolicy(serverName, true, false)
 	if err != nil {
 		return err
 	}
@@ -653,6 +675,7 @@ func Export(serverName string) error {
 		return err
 	}
 	log.Output(configTokenString)
+	config.WarnIfPasswordPolicyViolated(serverDetails)
 	return nil
 }
 
@@ -788,6 +811,7 @@ func (cc *ConfigCommand) use() error {
 			usingServerLog += fmt.Sprintf(" (%s)", serverFound.ArtifactoryUrl)
 		}
 		log.Info(usingServerLog)
+		config.WarnIfPasswordPolicyViolated(serverFound)
 		return nil
 	}
 	return errorutils.CheckErrorf("Could not find a server with ID '%s'.", cc.serverId)

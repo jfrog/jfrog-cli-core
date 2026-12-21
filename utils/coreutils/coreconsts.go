@@ -50,6 +50,9 @@ const (
 	CI                      = "CI"
 	ServerID                = "JFROG_CLI_SERVER_ID"
 	TransitiveDownload      = "JFROG_CLI_TRANSITIVE_DOWNLOAD"
+	// Sets what happens when --password holds anything other than a reference token: "warn" or "error".
+	//#nosec G101 -- an environment variable name, not a credential.
+	PasswordPolicyEnv = "JFROG_CLI_PASSWORD_POLICY"
 	// Token provided by the OIDC provider, used to exchange for an access token.
 	//#nosec G101 // False positive: This is not a hardcoded credential.
 	OidcExchangeTokenId = "JFROG_CLI_OIDC_EXCHANGE_TOKEN_ID"

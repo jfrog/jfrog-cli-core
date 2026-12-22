@@ -18,6 +18,9 @@ type producerConsumerWrapper struct {
 	errorsQueue                   *clientUtils.ErrorsQueue
 	// Set when the phase is stopped gracefully, see stopAwareRunner. Shared by the two runners.
 	stopped *atomic.Bool
+	// Set when the transfer action, which adds tasks outside the chunk-builder queue (include-files AQL pagination, delayed
+	// artifacts), returned an error. That error does not go through errorsQueue.
+	actionFailed *atomic.Bool
 	// Bounds the folders waiting in the chunk-builder queue, so that adding a folder to it never blocks.
 	// A pointer, because the wrapper is copied by value and the limiter holds atomics.
 	folderQueue *folderQueueLimiter

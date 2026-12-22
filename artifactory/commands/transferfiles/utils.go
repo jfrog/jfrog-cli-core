@@ -97,7 +97,7 @@ func appendDistinctIfNeeded(disabledDistinctiveAql bool) string {
 }
 
 func runAql(ctx context.Context, sourceRtDetails *config.ServerDetails, query string) (result *serviceUtils.AqlSearchResult, err error) {
-	serviceManager, err := createTransferServiceManager(ctx, sourceRtDetails, nil)
+	serviceManager, err := createAqlServiceManager(ctx, sourceRtDetails)
 	if err != nil {
 		return nil, err
 	}
@@ -292,8 +292,13 @@ func periodicallyUpdateThreadsAndStopStatus(pcWrapper *producerConsumerWrapper, 
 
 func updateThreadsWithState(pcWrapper *producerConsumerWrapper, buildInfoRepo bool, stateManager *state.TransferStateManager) error {
 	settings, err := utils.LoadTransferSettings()
-	if err != nil || settings == nil {
+	if err != nil {
 		return err
+	}
+	// Applied even when there are no settings, so removing them brings the defaults back.
+	refreshAqlLimits(settings)
+	if settings == nil {
+		return nil
 	}
 	calculatedChunkBuilderThreads, calculatedChunkUploaderThreads := settings.CalcNumberOfThreads(buildInfoRepo)
 	if GetChunkUploaderThreads() != calculatedChunkUploaderThreads {

@@ -46,6 +46,27 @@ func TestWrapAtWordBoundariesCountsDisplayWidth(t *testing.T) {
 	assert.Equal(t, "日本語\nの\n説明で\nす", got)
 }
 
+// A wide character that crosses the limit moves to the next line, so no line is wider than the column.
+func TestWrapAtWordBoundariesCutsWideCharactersWithinWidth(t *testing.T) {
+	assert.Equal(t, "日本\nbdd\n本", wrapAtWordBoundaries("日本bdd本", 4))
+	for _, width := range []int{1, 2, 3, 4, 5, 7} {
+		got := wrapAtWordBoundaries("日本bdd本x日本語abc", width)
+		for _, line := range strings.Split(got, "\n") {
+			// A wide character is two columns, so width 1 cannot be met. All other widths must hold.
+			if width > 1 {
+				assert.LessOrEqual(t, text.StringWidthWithoutEscSequences(line), width, "width %d, line %q", width, line)
+			}
+		}
+		assert.Equal(t, "日本bdd本x日本語abc", strings.ReplaceAll(got, "\n", ""), "no character is lost at width %d", width)
+	}
+}
+
+// A colour reset after a trailing space does not make an empty line. The text wraps like the uncoloured text.
+func TestWrapAtWordBoundariesTrailingResetKeepsOneLine(t *testing.T) {
+	assert.Equal(t, "red", wrapAtWordBoundaries("red ", 3))
+	assert.Equal(t, "\x1b[31mred\x1b[0m", wrapAtWordBoundaries("\x1b[31mred \x1b[0m", 3))
+}
+
 func TestWrapAtWordBoundariesIgnoresEscapeSequences(t *testing.T) {
 	colored := "\x1b[31mred\x1b[0m text here"
 	got := wrapAtWordBoundaries(colored, 9)

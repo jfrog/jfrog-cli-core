@@ -1,10 +1,21 @@
 package coreutils
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/jedib0t/go-pretty/v6/text"
 )
+
+// trailingEscapes matches the ANSI escape sequences at the end of a string.
+var trailingEscapes = regexp.MustCompile(`(?:\x1b\[[0-9;]*[A-Za-z])+$`)
+
+// trimTrailingSpaces removes the spaces at the end of s. Spaces that stand before a trailing escape
+// sequence (a colour reset) are removed too, and the sequence is kept.
+func trimTrailingSpaces(s string) string {
+	escapes := trailingEscapes.FindString(s)
+	return strings.TrimRight(s[:len(s)-len(escapes)], " ") + escapes
+}
 
 // wrapAtWordBoundaries wraps s to lines of at most width display columns. It breaks after a space or a "/",
 // and never inside a word. A single word that is wider than width is cut as a last resort.
@@ -46,22 +57,22 @@ func wrapParagraph(paragraph string, width int) []string {
 	var lines []string
 	line := ""
 	flush := func() {
-		if trimmed := strings.TrimRight(line, " "); trimmed != "" {
+		if trimmed := trimTrailingSpaces(line); trimmed != "" {
 			lines = append(lines, trimmed)
 		}
 		line = ""
 	}
 	for _, token := range splitWrapTokens(paragraph) {
-		if text.StringWidthWithoutEscSequences(strings.TrimRight(token, " ")) > width {
-			// A word that cannot fit on any line: cut it. WrapHard keeps escape sequences intact.
+		word := strings.TrimRight(token, " ")
+		if text.StringWidthWithoutEscSequences(word) > width {
+			// A word that cannot fit on any line: cut it. Escape sequences stay whole and count as zero width.
 			flush()
-			// WrapHard drops trailing spaces, so keep them for the join with the next word.
-			trailingSpaces := token[len(strings.TrimRight(token, " ")):]
-			cutLines := strings.Split(text.WrapHard(token, width), "\n")
+			trailingSpaces := token[len(word):]
+			cutLines := cutWord(word, width)
 			lines = append(lines, cutLines[:len(cutLines)-1]...)
 			token = cutLines[len(cutLines)-1] + trailingSpaces
 		}
-		if text.StringWidthWithoutEscSequences(strings.TrimRight(line+token, " ")) > width {
+		if text.StringWidthWithoutEscSequences(trimTrailingSpaces(line+token)) > width {
 			flush()
 		}
 		line += token
@@ -87,4 +98,38 @@ func splitWrapTokens(s string) []string {
 		tokens = append(tokens, s[start:])
 	}
 	return tokens
+}
+
+// cutWord cuts word into pieces of at most width display columns. It adds the display width of each
+// character, so a wide character (width 2) moves to the next piece when it does not fit. A piece holds at least
+// one character, so a wide character is never lost when width is 1. ANSI escape sequences stay whole.
+func cutWord(word string, width int) []string {
+	var pieces []string
+	var piece strings.Builder
+	pieceWidth := 0
+	for index := 0; index < len(word); {
+		if word[index] == 0x1b && index+1 < len(word) && word[index+1] == '[' {
+			end := index + 2
+			for end < len(word) && (word[end] < 0x40 || word[end] > 0x7e) {
+				end++
+			}
+			if end < len(word) {
+				end++
+			}
+			piece.WriteString(word[index:end])
+			index = end
+			continue
+		}
+		char := []rune(word[index:])[0]
+		charWidth := text.StringWidthWithoutEscSequences(string(char))
+		if pieceWidth > 0 && pieceWidth+charWidth > width {
+			pieces = append(pieces, piece.String())
+			piece.Reset()
+			pieceWidth = 0
+		}
+		piece.WriteRune(char)
+		pieceWidth += charWidth
+		index += len(string(char))
+	}
+	return append(pieces, piece.String())
 }

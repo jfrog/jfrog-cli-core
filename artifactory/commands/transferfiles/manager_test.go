@@ -1,11 +1,15 @@
 package transferfiles
 
 import (
+	"bytes"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jfrog/jfrog-client-go/utils/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRunProducerConsumers(t *testing.T) {
@@ -71,4 +75,62 @@ func TestRunProducerConsumersSlowActionProducer(t *testing.T) {
 	assert.Nil(t, panicked)
 	assert.NoError(t, addErr)
 	assert.EqualValues(t, 21, executed.Load())
+}
+
+const allFilesFoundMessage = "All files relevant to this phase were found"
+
+// Runs a producer-consumer with one chunk builder task and returns what it logged and the error it returned.
+func runProducerConsumersWithBuilderTask(t *testing.T, task func(int) error) (logOutput string, executionErr error) {
+	var logBuffer bytes.Buffer
+	previousLog := log.Logger
+	log.SetLogger(log.NewLogger(log.DEBUG, &logBuffer))
+	defer log.SetLogger(previousLog)
+
+	pcWrapper := newProducerConsumerWrapper()
+	_, err := pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(task, pcWrapper.errorsQueue.AddError)
+	require.NoError(t, err)
+	executionErr = runProducerConsumers(&pcWrapper, nil)
+	return logBuffer.String(), executionErr
+}
+
+func TestRunProducerConsumers_logsAllFilesFoundOnSuccess(t *testing.T) {
+	logOutput, err := runProducerConsumersWithBuilderTask(t, func(int) error { return nil })
+	assert.NoError(t, err)
+	assert.Contains(t, logOutput, allFilesFoundMessage)
+}
+
+func TestRunProducerConsumers_doesNotLogAllFilesFoundOnFailure(t *testing.T) {
+	logOutput, err := runProducerConsumersWithBuilderTask(t, func(int) error { return errors.New("AQL failed") })
+	assert.ErrorContains(t, err, "AQL failed")
+	assert.NotContains(t, logOutput, allFilesFoundMessage)
+}
+
+func TestRunProducerConsumers_doesNotLogAllFilesFoundWhenTheActionFailed(t *testing.T) {
+	var logBuffer bytes.Buffer
+	previousLog := log.Logger
+	log.SetLogger(log.NewLogger(log.DEBUG, &logBuffer))
+	defer log.SetLogger(previousLog)
+
+	pcWrapper := newProducerConsumerWrapper()
+	// The action (for example the include-files AQL pagination) failed, and its error does not go through the errors queue.
+	pcWrapper.actionFailed.Store(true)
+	_, err := pcWrapper.chunkBuilderProducerConsumer.AddTaskWithError(func(int) error { return nil }, pcWrapper.errorsQueue.AddError)
+	require.NoError(t, err)
+
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
+	assert.NotContains(t, logBuffer.String(), allFilesFoundMessage)
+}
+
+func TestRunProducerConsumers_doesNotLogAllFilesFoundAfterAGracefulStop(t *testing.T) {
+	var logBuffer bytes.Buffer
+	previousLog := log.Logger
+	log.SetLogger(log.NewLogger(log.DEBUG, &logBuffer))
+	defer log.SetLogger(previousLog)
+
+	pcWrapper := newProducerConsumerWrapper()
+	// A graceful stop skips the queued tasks and leaves nothing in the errors queue.
+	pcWrapper.skipQueuedTasks()
+
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
+	assert.NotContains(t, logBuffer.String(), allFilesFoundMessage)
 }

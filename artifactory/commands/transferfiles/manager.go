@@ -103,6 +103,10 @@ func (ftm *transferManager) doTransfer(pcWrapper *producerConsumerWrapper, trans
 		// Signals that the action will not add any more tasks, whether it succeeded, failed or was stopped.
 		defer close(actionDone)
 		actionErr = transferAction(pcWrapper, delayUploadHelper, &errorsChannelMng)
+		// Set before 'actionDone' is closed, which is what runProducerConsumers waits for.
+		if actionErr != nil && pcWrapper != nil && pcWrapper.actionFailed != nil {
+			pcWrapper.actionFailed.Store(true)
+		}
 		if pcWrapper == nil {
 			pollingTasksManager.stop()
 		}
@@ -203,6 +207,7 @@ func newProducerConsumerWrapper() producerConsumerWrapper {
 	stopped := &atomic.Bool{}
 
 	return producerConsumerWrapper{
+		actionFailed:                  &atomic.Bool{},
 		chunkUploaderProducerConsumer: &stopAwareRunner{Runner: chunkUploaderProducerConsumer, stopped: stopped},
 		chunkBuilderProducerConsumer:  &stopAwareRunner{Runner: chunkBuilderProducerConsumer, stopped: stopped},
 		stopped:                       stopped,
@@ -222,8 +227,7 @@ func runProducerConsumers(pcWrapper *producerConsumerWrapper, actionDone <-chan 
 	}()
 	go func() {
 		<-pcWrapper.chunkBuilderProducerConsumer.GetFinishedNotification()
-		log.Debug("Chunk builder producer consumer has completed all tasks. " +
-			"All files relevant to this phase were found and added to chunks that are being uploaded...")
+		log.Debug("Chunk builder producer consumer has completed all tasks.")
 		pcWrapper.chunkBuilderProducerConsumer.Done()
 	}()
 
@@ -238,5 +242,9 @@ func runProducerConsumers(pcWrapper *producerConsumerWrapper, actionDone <-chan 
 	}
 	pcWrapper.chunkUploaderProducerConsumer.Done()
 	executionErr = pcWrapper.errorsQueue.GetError()
+	// The chunk builders also finish when a task failed or the phase was stopped, so this is only true after a complete phase.
+	if executionErr == nil && !pcWrapper.endedEarly() {
+		log.Debug("All files relevant to this phase were found and added to chunks that are being uploaded...")
+	}
 	return
 }

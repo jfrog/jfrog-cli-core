@@ -228,7 +228,7 @@ func (m *fullTransferPhase) getPatternMatchingFiles(paginationOffset int) (resul
 	query := generatePatternBasedAqlQuery(m.repoKey, m.includeFilesPatterns, paginationOffset, m.disabledDistinctiveAql, m.timestampFilter)
 	aqlResults, err := runAql(m.context, m.srcRtDetails, query)
 	if err != nil {
-		return []servicesUtils.ResultItem{}, false, err
+		return []servicesUtils.ResultItem{}, false, fmt.Errorf("failed to search repository '%s' for the files matching the include-files patterns: %w", m.repoKey, err)
 	}
 
 	lastPage = len(aqlResults.Results) < AqlPaginationLimit
@@ -458,7 +458,7 @@ func (m *fullTransferPhase) getDirectoryContentAql(relativePath string, paginati
 	query := generateFolderContentAqlQuery(m.repoKey, relativePath, paginationOffset, m.disabledDistinctiveAql, m.timestampFilter)
 	aqlResults, err := runAql(m.context, m.srcRtDetails, query)
 	if err != nil {
-		return []servicesUtils.ResultItem{}, false, err
+		return []servicesUtils.ResultItem{}, false, fmt.Errorf("failed to list the content of folder '%s': %w", path.Join(m.repoKey, relativePath), err)
 	}
 
 	lastPage = len(aqlResults.Results) < AqlPaginationLimit

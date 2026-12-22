@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/jfrog/jfrog-cli-core/v2/utils/coreutils"
 	"github.com/jfrog/jfrog-cli-core/v2/utils/lock"
@@ -21,18 +22,61 @@ const (
 	// Maximum working threads allowed to execute the AQL queries
 	MaxChunkBuilderThreads = 16
 
+	// Default, minimum and maximum of the source AQL request timeout (in minutes) and of the number of retries of a failing source AQL request.
+	DefaultAqlTimeoutMinutes = 1
+	MinAqlTimeoutMinutes     = 1
+	MaxAqlTimeoutMinutes     = 120
+	DefaultAqlRetries        = 600
+	MinAqlRetries            = 1
+	MaxAqlRetries            = 1000
+
 	transferSettingsFile     = "transfer.conf"
 	transferSettingsLockFile = "transfer-settings"
 )
 
 type TransferSettings struct {
 	ThreadsNumber int `json:"threadsNumber,omitempty"`
+	// Timeout, in minutes, of a single source AQL request. Zero means the default.
+	AqlTimeoutMinutes int `json:"aqlTimeoutMinutes,omitempty"`
+	// Maximum number of retries of a failing source AQL request. Zero means the default.
+	AqlRetries int `json:"aqlRetries,omitempty"`
+}
+
+// AqlLimits returns the effective timeout and retry count of the source AQL requests.
+// An unset field, or a nil receiver, gives the default. A value outside its allowed range also gives the default,
+// and its name is returned in 'invalid' so the caller can warn about it.
+func (ts *TransferSettings) AqlLimits() (timeout time.Duration, retries int, invalid []string) {
+	timeout = DefaultAqlTimeoutMinutes * time.Minute
+	retries = DefaultAqlRetries
+	if ts == nil {
+		return
+	}
+	if ts.AqlTimeoutMinutes != 0 {
+		if ts.AqlTimeoutMinutes >= MinAqlTimeoutMinutes && ts.AqlTimeoutMinutes <= MaxAqlTimeoutMinutes {
+			timeout = time.Duration(ts.AqlTimeoutMinutes) * time.Minute
+		} else {
+			invalid = append(invalid, "aqlTimeoutMinutes")
+		}
+	}
+	if ts.AqlRetries != 0 {
+		if ts.AqlRetries >= MinAqlRetries && ts.AqlRetries <= MaxAqlRetries {
+			retries = ts.AqlRetries
+		} else {
+			invalid = append(invalid, "aqlRetries")
+		}
+	}
+	return
 }
 
 func (ts *TransferSettings) CalcNumberOfThreads(buildInfoRepo bool) (chunkBuilderThreads, chunkUploaderThreads int) {
-	chunkBuilderThreads = ts.ThreadsNumber
-	chunkUploaderThreads = ts.ThreadsNumber
-	if buildInfoRepo && MaxBuildInfoThreads < ts.ThreadsNumber {
+	threadsNumber := ts.ThreadsNumber
+	if threadsNumber < 1 {
+		// A settings file that holds only the AQL values has no thread count.
+		threadsNumber = DefaultThreads
+	}
+	chunkBuilderThreads = threadsNumber
+	chunkUploaderThreads = threadsNumber
+	if buildInfoRepo && MaxBuildInfoThreads < threadsNumber {
 		chunkBuilderThreads = MaxBuildInfoThreads
 		chunkUploaderThreads = MaxBuildInfoThreads
 	}

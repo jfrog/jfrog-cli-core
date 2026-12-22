@@ -18,12 +18,22 @@ type producerConsumerWrapper struct {
 	errorsQueue                   *clientUtils.ErrorsQueue
 	// Set when the phase is stopped gracefully, see stopAwareRunner. Shared by the two runners.
 	stopped *atomic.Bool
+	// Set when the transfer action, which adds tasks outside the chunk-builder queue (include-files AQL pagination, delayed
+	// artifacts), returned an error. That error does not go through errorsQueue.
+	actionFailed *atomic.Bool
 	// Bounds the folders waiting in the chunk-builder queue, so that adding a folder to it never blocks.
 	// A pointer, because the wrapper is copied by value and the limiter holds atomics.
 	folderQueue *folderQueueLimiter
 	// Bounds the upload tasks waiting in the uploader queue, so that adding a task to it never blocks (JFMIG-159).
 	// A pointer for the same reason as folderQueue.
 	uploadQueue *uploadQueueLimiter
+}
+
+// Reports whether the phase ended early, so it cannot claim that all its files were found: the transfer action returned
+// an error, which does not go through errorsQueue, or the phase was stopped gracefully, which leaves nothing in it either.
+// Safe on a wrapper built without the flags.
+func (pcWrapper *producerConsumerWrapper) endedEarly() bool {
+	return (pcWrapper.actionFailed != nil && pcWrapper.actionFailed.Load()) || (pcWrapper.stopped != nil && pcWrapper.stopped.Load())
 }
 
 // folderQueueLimiter keeps the chunk-builder queue from filling up with discovered folders.

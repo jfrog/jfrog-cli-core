@@ -751,6 +751,7 @@ func (tdc *TransferFilesCommand) initCurThreads(buildInfoRepo bool) error {
 	if err != nil {
 		return err
 	}
+	refreshAqlLimits(settings)
 	if settings != nil {
 		var uploaderThreads int
 		curChunkBuilderThreads, uploaderThreads = settings.CalcNumberOfThreads(buildInfoRepo)
@@ -766,6 +767,7 @@ func (tdc *TransferFilesCommand) initCurThreads(buildInfoRepo bool) error {
 	}
 
 	log.Info("Running with maximum", strconv.Itoa(GetChunkUploaderThreads()), "working threads...")
+	log.Info(aqlLimitsMessage())
 	return nil
 }
 

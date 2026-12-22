@@ -223,7 +223,16 @@ func (f *filesDiffPhase) getNonDockerTimeFrameFilesDiff(fromTimestamp, toTimesta
 		// Use default query without pattern filtering
 		query = generateDiffAqlQuery(f.repoKey, fromTimestamp, toTimestamp, paginationOffset, f.disabledDistinctiveAql, f.timestampFilter)
 	}
-	return runAql(f.context, f.srcRtDetails, query)
+	aqlResult, err = runAql(f.context, f.srcRtDetails, query)
+	if err != nil {
+		return nil, f.wrapDiffAqlError(err, fromTimestamp, toTimestamp)
+	}
+	return aqlResult, nil
+}
+
+// Adds the repository and the time frame to the error of a diff AQL request, so a failing query can be told apart in the log.
+func (f *filesDiffPhase) wrapDiffAqlError(err error, fromTimestamp, toTimestamp string) error {
+	return fmt.Errorf("failed to search repository '%s' for the files changed between %s and %s: %w", f.repoKey, fromTimestamp, toTimestamp, err)
 }
 
 // We handle docker repositories differently from other repositories.
@@ -241,7 +250,7 @@ func (f *filesDiffPhase) getDockerTimeFrameFilesDiff(fromTimestamp, toTimestamp 
 	}
 	manifestFilesResult, err := runAql(f.context, f.srcRtDetails, query)
 	if err != nil {
-		return
+		return nil, f.wrapDiffAqlError(err, fromTimestamp, toTimestamp)
 	}
 	var result []servicesUtils.ResultItem
 	if len(manifestFilesResult.Results) > 0 {
@@ -265,7 +274,7 @@ func (f *filesDiffPhase) getDockerTimeFrameFilesDiff(fromTimestamp, toTimestamp 
 				var pathsResult *servicesUtils.AqlSearchResult
 				pathsResult, err = runAql(f.context, f.srcRtDetails, generateGetDirContentAqlQuery(f.repoKey, batch))
 				if err != nil {
-					return
+					return nil, f.wrapDiffAqlError(err, fromTimestamp, toTimestamp)
 				}
 				// Merge "list.manifest.json" files with all other files.
 				result = append(result, pathsResult.Results...)

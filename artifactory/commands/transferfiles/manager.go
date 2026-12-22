@@ -242,8 +242,8 @@ func runProducerConsumers(pcWrapper *producerConsumerWrapper, actionDone <-chan 
 	}
 	pcWrapper.chunkUploaderProducerConsumer.Done()
 	executionErr = pcWrapper.errorsQueue.GetError()
-	// The chunk builders also finish when a task failed, so this is only true when the phase ended without an error.
-	if executionErr == nil && !pcWrapper.hasActionFailed() {
+	// The chunk builders also finish when a task failed or the phase was stopped, so this is only true after a complete phase.
+	if executionErr == nil && !pcWrapper.endedEarly() {
 		log.Debug("All files relevant to this phase were found and added to chunks that are being uploaded...")
 	}
 	return

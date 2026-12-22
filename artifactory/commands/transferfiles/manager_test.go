@@ -120,3 +120,17 @@ func TestRunProducerConsumers_doesNotLogAllFilesFoundWhenTheActionFailed(t *test
 	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
 	assert.NotContains(t, logBuffer.String(), allFilesFoundMessage)
 }
+
+func TestRunProducerConsumers_doesNotLogAllFilesFoundAfterAGracefulStop(t *testing.T) {
+	var logBuffer bytes.Buffer
+	previousLog := log.Logger
+	log.SetLogger(log.NewLogger(log.DEBUG, &logBuffer))
+	defer log.SetLogger(previousLog)
+
+	pcWrapper := newProducerConsumerWrapper()
+	// A graceful stop skips the queued tasks and leaves nothing in the errors queue.
+	pcWrapper.skipQueuedTasks()
+
+	assert.NoError(t, runProducerConsumers(&pcWrapper, nil))
+	assert.NotContains(t, logBuffer.String(), allFilesFoundMessage)
+}

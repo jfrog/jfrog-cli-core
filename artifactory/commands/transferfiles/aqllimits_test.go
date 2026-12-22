@@ -216,3 +216,50 @@ func TestGetPatternMatchingFiles_errorNamesTheRepository(t *testing.T) {
 	assert.ErrorContains(t, err, "my-repo")
 	assert.ErrorContains(t, err, "Client.Timeout")
 }
+
+func TestThreadsFromSettingsWithOnlyAqlValues(t *testing.T) {
+	cleanUpJfrogHome, err := tests.SetJfrogHome()
+	require.NoError(t, err)
+	defer cleanUpJfrogHome()
+	resetAqlLimits(t)
+	restoreThreads(t)
+	previousLog := clientutilstests.RedirectLogOutputToNil()
+	defer log.SetLogger(previousLog)
+
+	// The settings file has no thread count, as when a script writes only the AQL values.
+	require.NoError(t, artifactoryutils.SaveTransferSettings(&artifactoryutils.TransferSettings{AqlTimeoutMinutes: 5}))
+
+	require.NoError(t, (&TransferFilesCommand{}).initCurThreads(false))
+	assert.Equal(t, artifactoryutils.DefaultThreads, GetChunkUploaderThreads())
+	assert.Equal(t, artifactoryutils.DefaultThreads, GetChunkBuilderThreads())
+
+	setChunkUploaderThreads(3)
+	require.NoError(t, updateThreadsWithState(nil, false, nil))
+	assert.Equal(t, artifactoryutils.DefaultThreads, GetChunkUploaderThreads())
+}
+
+func newSlowAqlDiffPhase(t *testing.T, packageType string) *filesDiffPhase {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+	}))
+	t.Cleanup(server.Close)
+	resetAqlLimits(t)
+	setAqlLimits(50*time.Millisecond, 0)
+	return &filesDiffPhase{phaseBase: phaseBase{context: context.Background(), repoKey: "my-repo", packageType: packageType, srcRtDetails: newTestTargetServerDetails(server.URL)}}
+}
+
+func TestGetTimeFrameFilesDiff_errorNamesTheRepository(t *testing.T) {
+	previousLog := clientutilstests.RedirectLogOutputToNil()
+	defer log.SetLogger(previousLog)
+
+	for _, packageType := range []string{"generic", docker} {
+		t.Run(packageType, func(t *testing.T) {
+			phase := newSlowAqlDiffPhase(t, packageType)
+			_, _, err := phase.getTimeFrameFilesDiff("2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z", 0)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "my-repo")
+			assert.ErrorContains(t, err, "2026-01-01T00:00:00.000Z")
+			assert.ErrorContains(t, err, "Client.Timeout")
+		})
+	}
+}

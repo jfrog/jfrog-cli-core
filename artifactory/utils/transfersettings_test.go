@@ -76,3 +76,13 @@ func TestSaveAndLoadAqlLimits(t *testing.T) {
 	assert.Equal(t, 15, settings.AqlTimeoutMinutes)
 	assert.Equal(t, 40, settings.AqlRetries)
 }
+
+// A settings file that holds only the AQL values has no thread count. It must not reduce the transfer to one thread.
+func TestCalcNumberOfThreads_unsetThreadsUseTheDefault(t *testing.T) {
+	for _, threads := range []int{0, -3} {
+		settings := &TransferSettings{ThreadsNumber: threads, AqlTimeoutMinutes: 5}
+		builderThreads, uploaderThreads := settings.CalcNumberOfThreads(false)
+		assert.Equal(t, DefaultThreads, builderThreads)
+		assert.Equal(t, DefaultThreads, uploaderThreads)
+	}
+}

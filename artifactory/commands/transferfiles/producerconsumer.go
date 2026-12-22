@@ -29,9 +29,11 @@ type producerConsumerWrapper struct {
 	uploadQueue *uploadQueueLimiter
 }
 
-// Reports whether the transfer action returned an error. Safe on a wrapper built without the flag.
-func (pcWrapper *producerConsumerWrapper) hasActionFailed() bool {
-	return pcWrapper.actionFailed != nil && pcWrapper.actionFailed.Load()
+// Reports whether the phase ended early, so it cannot claim that all its files were found: the transfer action returned
+// an error, which does not go through errorsQueue, or the phase was stopped gracefully, which leaves nothing in it either.
+// Safe on a wrapper built without the flags.
+func (pcWrapper *producerConsumerWrapper) endedEarly() bool {
+	return (pcWrapper.actionFailed != nil && pcWrapper.actionFailed.Load()) || (pcWrapper.stopped != nil && pcWrapper.stopped.Load())
 }
 
 // folderQueueLimiter keeps the chunk-builder queue from filling up with discovered folders.

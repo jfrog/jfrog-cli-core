@@ -69,9 +69,14 @@ func (ts *TransferSettings) AqlLimits() (timeout time.Duration, retries int, inv
 }
 
 func (ts *TransferSettings) CalcNumberOfThreads(buildInfoRepo bool) (chunkBuilderThreads, chunkUploaderThreads int) {
-	chunkBuilderThreads = ts.ThreadsNumber
-	chunkUploaderThreads = ts.ThreadsNumber
-	if buildInfoRepo && MaxBuildInfoThreads < ts.ThreadsNumber {
+	threadsNumber := ts.ThreadsNumber
+	if threadsNumber < 1 {
+		// A settings file that holds only the AQL values has no thread count.
+		threadsNumber = DefaultThreads
+	}
+	chunkBuilderThreads = threadsNumber
+	chunkUploaderThreads = threadsNumber
+	if buildInfoRepo && MaxBuildInfoThreads < threadsNumber {
 		chunkBuilderThreads = MaxBuildInfoThreads
 		chunkUploaderThreads = MaxBuildInfoThreads
 	}

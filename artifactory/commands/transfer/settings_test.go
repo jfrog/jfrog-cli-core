@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jfrog/jfrog-cli-core/v2/artifactory/utils"
 	"github.com/stretchr/testify/assert"
@@ -110,4 +111,13 @@ func TestBuildTransferSettings(t *testing.T) {
 			assert.Equal(t, testCase.expected, settings)
 		})
 	}
+}
+
+func TestAqlWorstCaseMessage(t *testing.T) {
+	// 601 attempts of 1 minute, plus 600 waits of 5 seconds.
+	assert.Equal(t, "Note - a failing AQL request is given up after about 10h51m0s (up to 601 attempts of up to 1m0s each, 5 seconds apart).",
+		aqlWorstCaseMessage(time.Minute, 600))
+	// 2 attempts of 5 minutes, plus one wait of 5 seconds.
+	assert.Equal(t, "Note - a failing AQL request is given up after about 10m5s (up to 2 attempts of up to 5m0s each, 5 seconds apart).",
+		aqlWorstCaseMessage(5*time.Minute, 1))
 }

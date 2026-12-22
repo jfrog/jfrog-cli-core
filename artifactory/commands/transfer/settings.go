@@ -14,6 +14,9 @@ import (
 
 const MaxThreadsLimit = 1024
 
+// The wait between the attempts of a failing AQL request, as set in the transfer command.
+const aqlRetryWait = 5 * time.Second
+
 type TransferSettingsCommand struct {
 }
 
@@ -55,6 +58,8 @@ func (tst *TransferSettingsCommand) Run() error {
 		return err
 	}
 	log.Output("The settings were saved successfully. It might take a few moments for the new settings to take effect.")
+	savedTimeout, savedRetries, _ := conf.AqlLimits()
+	log.Output(aqlWorstCaseMessage(savedTimeout, savedRetries))
 	log.Output(fmt.Sprintf("Note - For Build Info repositories, the number of worker threads will be limited to %d.", utils.MaxBuildInfoThreads))
 	return nil
 }
@@ -123,4 +128,13 @@ func buildTransferSettings(current *utils.TransferSettings, threadsInput, timeou
 		settings.AqlRetries = 0
 	}
 	return settings, nil
+}
+
+// Says how long a failing AQL request can take before the CLI gives up, so the operator sees what the two values add up to.
+// Each of the retries is one more attempt, and the CLI waits between attempts.
+func aqlWorstCaseMessage(timeout time.Duration, retries int) string {
+	attempts := retries + 1
+	total := time.Duration(attempts)*timeout + time.Duration(retries)*aqlRetryWait
+	return fmt.Sprintf("Note - a failing AQL request is given up after about %s (up to %d attempts of up to %s each, %d seconds apart).",
+		total, attempts, timeout, int(aqlRetryWait/time.Second))
 }

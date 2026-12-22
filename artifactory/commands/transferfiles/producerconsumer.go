@@ -29,6 +29,11 @@ type producerConsumerWrapper struct {
 	uploadQueue *uploadQueueLimiter
 }
 
+// Reports whether the transfer action returned an error. Safe on a wrapper built without the flag.
+func (pcWrapper *producerConsumerWrapper) hasActionFailed() bool {
+	return pcWrapper.actionFailed != nil && pcWrapper.actionFailed.Load()
+}
+
 // folderQueueLimiter keeps the chunk-builder queue from filling up with discovered folders.
 //
 // The chunk builder threads are both the producers and the only consumers of the folder tasks in that queue. When the

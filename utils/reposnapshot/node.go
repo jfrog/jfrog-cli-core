@@ -285,6 +285,10 @@ func (node *Node) RestartExploring() error {
 	return node.action(func(node *Node) error {
 		node.NodeStatus = Exploring
 		node.filesCount = 0
+		// The directory is re-scanned from scratch and every file found is added to the totals again,
+		// so the totals loaded from the snapshot must be dropped to avoid counting them twice.
+		node.totalFilesCount = 0
+		node.totalFilesSize = 0
 		return nil
 	})
 }

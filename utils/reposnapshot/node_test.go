@@ -125,3 +125,55 @@ func TestCheckCompletedWhileChildIsBeingFilled(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// Restarting a node's exploration must not keep the totals loaded from the snapshot,
+// because the re-scan adds every file again. Otherwise each restart inflates the totals.
+func TestRestartExploringResetsTotals(t *testing.T) {
+	node := CreateNewNode("dir", nil)
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, node.IncrementFilesCount(10))
+	}
+
+	for restart := 0; restart < 3; restart++ {
+		assert.NoError(t, node.RestartExploring())
+		for i := 0; i < 3; i++ {
+			assert.NoError(t, node.IncrementFilesCount(10))
+		}
+		assert.EqualValues(t, 3, node.totalFilesCount)
+		assert.EqualValues(t, 30, node.totalFilesSize)
+		assert.EqualValues(t, 3, node.filesCount)
+	}
+}
+
+// Resume path: load a snapshot holding one completed directory and one unfinished directory with saved totals,
+// re-scan the unfinished one, complete it, and expect the totals to count its files once.
+func TestResumeFromSnapshotDoesNotDoubleCountTotals(t *testing.T) {
+	wrapper := &NodeExportWrapper{
+		Name: "root",
+		Children: []*NodeExportWrapper{
+			{Name: "done", Completed: true, TotalFilesCount: 5, TotalFilesSize: 50},
+			{Name: "unfinished", TotalFilesCount: 3, TotalFilesSize: 30},
+		},
+	}
+	root := wrapper.convertToNode()
+	children, err := root.GetChildren()
+	assert.NoError(t, err)
+	assert.Len(t, children, 2)
+	done, unfinished := children[0], children[1]
+
+	// The transfer restarts exploring the unfinished directory and finds the same 3 files again.
+	assert.NoError(t, unfinished.RestartExploring())
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, unfinished.IncrementFilesCount(10))
+	}
+	assert.NoError(t, unfinished.MarkDoneExploring())
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, unfinished.DecrementFilesCount())
+	}
+	checkCompleted(t, true, done, unfinished)
+
+	totalFilesCount, totalFilesSize, err := root.CalculateTransferredFilesAndSize()
+	assert.NoError(t, err)
+	assert.EqualValues(t, 8, totalFilesCount)
+	assert.EqualValues(t, 80, totalFilesSize)
+}

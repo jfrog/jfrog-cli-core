@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/jedib0t/go-pretty/v6/text"
+	"github.com/rivo/uniseg"
 )
 
 // trailingEscapes matches the ANSI escape sequences at the end of a string.
@@ -101,8 +102,8 @@ func splitWrapTokens(s string) []string {
 }
 
 // cutWord cuts word into pieces of at most width display columns. It adds the display width of each
-// character, so a wide character (width 2) moves to the next piece when it does not fit. A piece holds at least
-// one character, so a wide character is never lost when width is 1. ANSI escape sequences stay whole.
+// grapheme cluster, so a wide character (width 2) or a joined emoji moves to the next piece when it does not fit.
+// A piece holds at least one cluster, so a wide character is never lost when width is 1. ANSI escape sequences stay whole.
 func cutWord(word string, width int) []string {
 	var pieces []string
 	var piece strings.Builder
@@ -120,16 +121,17 @@ func cutWord(word string, width int) []string {
 			index = end
 			continue
 		}
-		char := []rune(word[index:])[0]
-		charWidth := text.StringWidthWithoutEscSequences(string(char))
-		if pieceWidth > 0 && pieceWidth+charWidth > width {
+		// A grapheme cluster is one glyph on screen (for example a joined emoji). Never cut inside it.
+		cluster, _, _, _ := uniseg.FirstGraphemeClusterInString(word[index:], -1)
+		clusterWidth := text.StringWidthWithoutEscSequences(cluster)
+		if pieceWidth > 0 && pieceWidth+clusterWidth > width {
 			pieces = append(pieces, piece.String())
 			piece.Reset()
 			pieceWidth = 0
 		}
-		piece.WriteRune(char)
-		pieceWidth += charWidth
-		index += len(string(char))
+		piece.WriteString(cluster)
+		pieceWidth += clusterWidth
+		index += len(cluster)
 	}
 	return append(pieces, piece.String())
 }

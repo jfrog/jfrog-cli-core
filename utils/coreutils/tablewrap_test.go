@@ -61,6 +61,14 @@ func TestWrapAtWordBoundariesCutsWideCharactersWithinWidth(t *testing.T) {
 	}
 }
 
+// A joined emoji (woman + ZWJ + laptop) is one glyph. It moves to the next line as a whole, never split.
+func TestWrapAtWordBoundariesKeepsJoinedEmojiWhole(t *testing.T) {
+	const emoji = "\U0001F469\u200D\U0001F4BB"
+	got := wrapAtWordBoundaries(emoji+"abcd", 3)
+	assert.Equal(t, emoji+"\nabc\nd", got)
+	assert.Equal(t, emoji, wrapAtWordBoundaries(emoji, 1), "a cluster wider than the column is kept")
+}
+
 // A colour reset after a trailing space does not make an empty line. The text wraps like the uncoloured text.
 func TestWrapAtWordBoundariesTrailingResetKeepsOneLine(t *testing.T) {
 	assert.Equal(t, "red", wrapAtWordBoundaries("red ", 3))

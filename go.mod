@@ -15,7 +15,7 @@ require (
 	github.com/jedib0t/go-pretty/v6 v6.8.3
 	github.com/jfrog/build-info-go v1.13.1-0.20261119035914-0b17e15171f8
 	github.com/jfrog/gofrog v1.7.8
-	github.com/jfrog/jfrog-client-go v1.55.1-0.20261201094025-f76c665c8a45
+	github.com/jfrog/jfrog-client-go v1.55.1-0.20261221123507-a0f7b98d8e82
 	github.com/magiconair/properties v1.18.11
 	github.com/manifoldco/promptui v0.9.0
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c

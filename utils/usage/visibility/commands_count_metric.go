@@ -35,6 +35,7 @@ type commandsCountLabels struct {
 	IsInteractive                        string `json:"is_interactive,omitempty"`
 	PackageAlias                         string `json:"package_alias,omitempty"`
 	PackageManager                       string `json:"package_manager,omitempty"`
+	AuthType                             string `json:"auth_type,omitempty"`
 }
 
 func NewCommandsCountMetric(commandName string) services.VisibilityMetric {
@@ -105,5 +106,16 @@ func NewCommandsCountMetricWithEnhancedData(commandName string, metricsData *Met
 		}
 	}
 
+	return metric
+}
+
+// NewCommandsCountMetricWithAuthType is NewCommandsCountMetricWithEnhancedData with the auth_type label
+// (see config.AuthTypeLabel: the type only, never a credential). The label is set even when metricsData is nil,
+// so commands that do not collect metrics still report it. An empty authType leaves the label out.
+func NewCommandsCountMetricWithAuthType(commandName string, metricsData *MetricsData, authType string) services.VisibilityMetric {
+	metric := NewCommandsCountMetricWithEnhancedData(commandName, metricsData)
+	if labels, ok := metric.Labels.(*commandsCountLabels); ok {
+		labels.AuthType = authType
+	}
 	return metric
 }

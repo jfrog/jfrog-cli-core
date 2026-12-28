@@ -136,8 +136,15 @@ func ReportUsage(commandName string, serverDetails *config.ServerDetails, channe
 
 // reportUsageToVisibilitySystem sends enhanced metrics to the visibility system
 func reportUsageToVisibilitySystem(commandName string, serverDetails *config.ServerDetails) {
-	var commandsCountMetric services.VisibilityMetric
+	commandsCountMetric := newVisibilityCommandsCountMetric(commandName, serverDetails)
+	if err := visibility.NewVisibilitySystemManager(serverDetails).SendUsage(commandsCountMetric); err != nil {
+		log.Debug("Visibility System Usage reporting:", err.Error())
+	}
+}
 
+// newVisibilityCommandsCountMetric builds the commands count metric from the metrics collected for the command
+// and the authentication type of the server (the type only, never a credential).
+func newVisibilityCommandsCountMetric(commandName string, serverDetails *config.ServerDetails) services.VisibilityMetric {
 	metricsData := GetCollectedMetrics(commandName)
 	var visibilityMetricsData *visibility.MetricsData
 	if metricsData != nil {
@@ -157,11 +164,7 @@ func reportUsageToVisibilitySystem(commandName string, serverDetails *config.Ser
 			PackageManager: metricsData.PackageManager,
 		}
 	}
-	commandsCountMetric = visibility.NewCommandsCountMetricWithEnhancedData(commandName, visibilityMetricsData)
-
-	if err := visibility.NewVisibilitySystemManager(serverDetails).SendUsage(commandsCountMetric); err != nil {
-		log.Debug("Visibility System Usage reporting:", err.Error())
-	}
+	return visibility.NewCommandsCountMetricWithAuthType(commandName, visibilityMetricsData, config.AuthTypeLabel(serverDetails))
 }
 
 func reportUsageToArtifactoryCallHome(commandName string, serviceManager rtClient.ArtifactoryServicesManager) {

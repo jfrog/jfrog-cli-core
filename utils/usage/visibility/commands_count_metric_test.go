@@ -337,3 +337,30 @@ func TestNewCommandsCountMetric_PackageManagerWithoutAlias(t *testing.T) {
 	assert.NotContains(t, string(metricJSON), `"package_alias"`)
 	assert.Contains(t, string(metricJSON), `"package_manager":"npm"`)
 }
+
+func TestCommandsCountMetricAuthTypeLabel(t *testing.T) {
+	testCases := []struct {
+		name        string
+		metricsData *MetricsData
+		authType    string
+		expected    string
+	}{
+		{name: "auth type set", metricsData: &MetricsData{}, authType: "reference_token", expected: `"auth_type":"reference_token"`},
+		// Commands that do not collect metrics still report the auth type.
+		{name: "auth type set, no enhanced data", metricsData: nil, authType: "password", expected: `"auth_type":"password"`},
+		{name: "no auth type", metricsData: &MetricsData{}, authType: "", expected: ""},
+		{name: "no auth type, no enhanced data", metricsData: nil, authType: "", expected: ""},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			metricJSON, err := json.Marshal(NewCommandsCountMetricWithAuthType("auth-type-test-command", testCase.metricsData, testCase.authType))
+			assert.NoError(t, err)
+			if testCase.expected == "" {
+				// An unknown auth type is left out rather than sent empty.
+				assert.NotContains(t, string(metricJSON), "auth_type")
+				return
+			}
+			assert.Contains(t, string(metricJSON), testCase.expected)
+		})
+	}
+}

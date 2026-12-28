@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1223,5 +1224,43 @@ func TestExec_NonPMAfterPM_NoLeakage(t *testing.T) {
 	}
 	if nonPMMetrics.PackageAlias {
 		t.Errorf("non-PM command leaked package_alias=true from previous PM command")
+	}
+}
+
+func TestVisibilityMetricReportsAuthTypeOnly(t *testing.T) {
+	// A dummy value that must never appear in the metric.
+	const sensitiveValue = "dummy-value-for-auth-type-test"
+	testCases := []struct {
+		name          string
+		serverDetails *config.ServerDetails
+		expected      string
+	}{
+		{name: "password", serverDetails: &config.ServerDetails{User: "admin", Password: sensitiveValue}, expected: "password"},
+		{name: "access token", serverDetails: &config.ServerDetails{AccessToken: sensitiveValue + ".payload.signature"}, expected: "access_token"},
+		{name: "no credentials", serverDetails: &config.ServerDetails{}, expected: "none"},
+	}
+	for _, testCase := range testCases {
+		// The auth type is reported whether or not the command collected metrics.
+		for _, collected := range []bool{true, false} {
+			t.Run(testCase.name+", metrics collected: "+strconv.FormatBool(collected), func(t *testing.T) {
+				ClearAllMetrics()
+				defer ClearAllMetrics()
+				commandName := "auth-type-command"
+				if collected {
+					CollectMetrics(commandName, nil)
+				}
+
+				metricJSON, err := json.Marshal(newVisibilityCommandsCountMetric(commandName, testCase.serverDetails))
+				if err != nil {
+					t.Fatalf("Failed to marshal metric: %v", err)
+				}
+				if !strings.Contains(string(metricJSON), `"auth_type":"`+testCase.expected+`"`) {
+					t.Errorf("Expected auth_type %q in %s", testCase.expected, metricJSON)
+				}
+				if strings.Contains(string(metricJSON), sensitiveValue) {
+					t.Errorf("The metric must not hold the credential: %s", metricJSON)
+				}
+			})
+		}
 	}
 }

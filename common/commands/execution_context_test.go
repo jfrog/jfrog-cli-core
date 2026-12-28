@@ -119,6 +119,98 @@ func TestDetectAgent_CoworkEmitsClaude(t *testing.T) {
 	assert.Equal(t, nameClaude, detectAgent())
 }
 
+func TestDetectAgent_FactoryDroidSession(t *testing.T) {
+	// Literals are independent of the detector table so a typo there fails this test.
+	clearAgentEnvVars(t)
+	t.Setenv("FACTORY_SESSION_ID", "6f1d1c1e-0000-4000-8000-000000000000")
+	assert.Equal(t, "factory_droid", detectAgent())
+}
+
+func TestDetectAgent_FactoryDroidStartedInsideClaude(t *testing.T) {
+	// Droid passes its environment on, so its shell commands still carry the
+	// variables of the Claude Code session it was started from.
+	clearAgentEnvVars(t)
+	for _, env := range []string{"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_IS_COWORK"} {
+		t.Setenv(env, "1")
+	}
+	assert.Equal(t, nameClaude, detectAgent())
+	t.Setenv("FACTORY_SESSION_ID", "6f1d1c1e-0000-4000-8000-000000000000")
+	assert.Equal(t, nameFactoryDroid, detectAgent())
+}
+
+func TestDetectAgent_FactoryConfigNotASessionMarker(t *testing.T) {
+	// FACTORY_API_KEY is how a human or CI signs in to Droid.
+	clearAgentEnvVars(t)
+	t.Setenv("FACTORY_API_KEY", "x")
+	assert.Equal(t, "", detectAgent())
+}
+
+func TestDetectAgent_SessionMarkers(t *testing.T) {
+	// Literals are independent of the detector table so a typo there fails this test.
+	cases := []struct{ env, value, want string }{
+		{"KIRO_SESSION_ID", "sess_6f1d1c1e", "kiro"},
+		{"JUNIE_SHIM_PATH", "/home/me/.local/bin/junie", "junie"},
+		{"HERMES_SESSION_ID", "20261224_101500", "hermes"},
+		{"HERMES_AGENT", "true", "hermes"},
+		{"GROK_SESSION_ID", "s-1", "grok"},
+		{"OPENCLAW_SHELL", "exec", "openclaw"},
+		{"VIBE_SESSION", "1", "mistral_vibe"},
+		{"DEEPAGENTS_CODE", "1", "deepagents"},
+		{"OZ_RUN_ID", "6f1d1c1e", "warp"},
+		{"KILO", "1", "kilocode"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.env, func(t *testing.T) {
+			clearAgentEnvVars(t)
+			t.Setenv(tc.env, tc.value)
+			assert.Equal(t, tc.want, detectAgent())
+		})
+	}
+}
+
+func TestDetectAgent_HumanOrConfigValuesNotSessionMarkers(t *testing.T) {
+	cases := []struct{ env, value string }{
+		{"OPENCLAW_SHELL", "tui-local"},  // a human's "!" command in the OpenClaw UI
+		{"OPENCLAW_SHELL", "acp-client"}, // OpenClaw's own bridge process
+		{"JUNIE_DATA", "/opt/junie"},     // where Junie keeps its data, user-settable
+		{envTermProgram, "kiro"},         // Kiro IDE integrated terminal
+		{envTermProgram, "WarpTerminal"}, // Warp terminal
+	}
+	for _, tc := range cases {
+		t.Run(tc.env+"="+tc.value, func(t *testing.T) {
+			clearAgentEnvVars(t)
+			t.Setenv(tc.env, tc.value)
+			assert.Equal(t, "", detectAgent())
+		})
+	}
+}
+
+func TestDetectAgent_KiloIsNotOpenCode(t *testing.T) {
+	// Kilo is a fork of OpenCode and sets both on every process.
+	clearAgentEnvVars(t)
+	t.Setenv("OPENCODE", "1")
+	t.Setenv(envAgent, "1")
+	assert.Equal(t, "opencode", detectAgent())
+	t.Setenv("KILO", "1")
+	assert.Equal(t, "kilocode", detectAgent())
+}
+
+func TestDetectAgent_AgentHostedByWarpCloudRun(t *testing.T) {
+	clearAgentEnvVars(t)
+	t.Setenv("OZ_RUN_ID", "6f1d1c1e")
+	assert.Equal(t, "warp", detectAgent())
+	// A value we do not know says less than the run ID.
+	t.Setenv(envAIAgent, "brand-new-agent")
+	assert.Equal(t, "warp", detectAgent())
+	t.Setenv(envAIAgent, "devin_3000-11-1_agent")
+	assert.Equal(t, "devin", detectAgent())
+	t.Setenv(envAIAgent, "")
+	t.Setenv(envAgent, "goose")
+	assert.Equal(t, "goose", detectAgent())
+	t.Setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+	assert.Equal(t, nameClaude, detectAgent())
+}
+
 func TestDetectAgent_AmazonQUnrelatedExecutionEnv(t *testing.T) {
 	clearAgentEnvVars(t)
 	t.Setenv("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE")
@@ -160,13 +252,57 @@ func TestDetectAgent_GenericValueMapsToKnownAgent(t *testing.T) {
 		aliasGitHubCopilotVSCodeAgent: nameCopilot,
 		"grok-cli":                    nameGrok,
 		"grok-build":                  nameGrok,
-		"totally-made-up":             AgentUnknown,
+		"droid":                       nameFactoryDroid,
+		"factory-droid":               nameFactoryDroid,
+		nameFactoryDroid:              nameFactoryDroid,
+		"claude_code":                 nameClaude,
+		"auggie":                      "augment",
+		"kilo-code":                   "kilocode",
+		"hermes-agent":                "hermes",
+		"openhands":                   "openhands",
+		"v0":                          "v0",
+		"fx":                          "fx",
+		// Name, then version and surface, as the agents really write it.
+		"claude-code_2-1-355_agent":             nameClaude,
+		"devin_3000-11-1_agent":                 "devin",
+		"gitlab-lsp_8.95.0":                     "gitlab_duo",
+		"gitlab-lsp_8.95.0__visual-studio-code": "gitlab_duo",
+		"github_copilot_cloud_agent":            nameCopilot,
+		"github-copilot-cloud-agent":            nameCopilot,
+		"github_copilot_cloud_agent_1-2-3":      nameCopilot,
+		"github_copilot_app_agent":              nameCopilot,
+		"github_copilot_vscode_agent@1.2.3":     nameCopilot,
+		"factory_droid_1-41-0_agent":            nameFactoryDroid,
+		"totally-made-up":                       AgentUnknown,
+		"totally-made-up_1-2-3_agent":           AgentUnknown,
+		"pi-hole":                               AgentUnknown,
+		"pi_worker_1":                           AgentUnknown,
+		"amp_build":                             AgentUnknown,
+		// Only listed names count: "_agent" at the end changes nothing.
+		"pi_worker_agent":            AgentUnknown,
+		"amp_foo_agent":              AgentUnknown,
+		"devin_agent":                AgentUnknown,
+		"github_copilot_other_agent": AgentUnknown,
+		"_agent":                     AgentUnknown,
+		"1":                          AgentUnknown,
 	}
 	for value, want := range cases {
 		t.Run(value, func(t *testing.T) {
 			clearAgentEnvVars(t)
 			t.Setenv(envAIAgent, value)
 			assert.Equal(t, want, detectAgent())
+		})
+	}
+}
+
+func TestDetectAgent_GenericValueSaysNoAgent(t *testing.T) {
+	for _, value := range []string{"0", "false", "No", " off "} {
+		t.Run(value, func(t *testing.T) {
+			clearAgentEnvVars(t)
+			t.Setenv(envAIAgent, value)
+			assert.Equal(t, "", detectAgent())
+			t.Setenv(envAgent, "goose")
+			assert.Equal(t, "goose", detectAgent())
 		})
 	}
 }
@@ -265,6 +401,7 @@ func clearAgentEnvVars(t *testing.T) {
 	}
 	t.Setenv(envAgent, "")
 	t.Setenv(envAIAgent, "")
+	t.Setenv(envWarpCloudRun, "")
 	// Cleared even though no longer detectors — leftover process env must not
 	// bleed into tests that assert human / strong-signal behaviour.
 	t.Setenv(envCursorTraceID, "")
@@ -280,6 +417,7 @@ func clearAgentEnvVars(t *testing.T) {
 	t.Setenv("ROO_CODE_IPC_SOCKET_PATH", "")
 	t.Setenv("KILO_PID", "")
 	t.Setenv("KILOCODE_FEATURE", "")
+	t.Setenv("JUNIE_DATA", "")
 	t.Setenv(envTermProgram, "")
 	t.Setenv(envTerm, "")
 	t.Setenv(envTmux, "")
@@ -364,6 +502,18 @@ func TestDetectExecutionContext_ClientClaudeAppWithoutKnownIDE(t *testing.T) {
 	assert.Equal(t, nameClaude, ec.Client)
 }
 
+func TestDetectExecutionContext_ClientFactoryDroidIsTheTerminal(t *testing.T) {
+	resetExecutionContextForTest(t)
+	clearAgentEnvVars(t)
+	t.Setenv("FACTORY_SESSION_ID", "6f1d1c1e-0000-4000-8000-000000000000")
+	t.Setenv(envTermProgram, termProgramItermApp)
+
+	ec := DetectExecutionContext()
+	assert.True(t, ec.IsAgent)
+	assert.Equal(t, nameFactoryDroid, ec.Agent)
+	assert.Equal(t, nameIterm, ec.Client)
+}
+
 func TestDetectExecutionContext_ClientCopilotVscodePlugin(t *testing.T) {
 	resetExecutionContextForTest(t)
 	clearAgentEnvVars(t)
@@ -405,6 +555,10 @@ func TestDetectExecutionContext_ClientCopilotAliasMatchesSession(t *testing.T) {
 		{"AI_AGENT uppercase", envAIAgent, "GITHUB_COPILOT_VSCODE_AGENT"},
 		{"AI_AGENT padded versioned", envAIAgent, "  github_copilot_vscode_agent@1.2.3  "},
 		{"AGENT lowercase", envAgent, aliasGitHubCopilotVSCodeAgent},
+		{"AI_AGENT hyphens", envAIAgent, "github-copilot-vscode-agent"},
+		{"AGENT hyphens", envAgent, "github-copilot-vscode-agent"},
+		{"AI_AGENT version suffix", envAIAgent, "github-copilot-vscode-agent_1.2.3_agent"},
+		{"AGENT version suffix", envAgent, "github_copilot_vscode_agent_1.2.3"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -415,6 +569,58 @@ func TestDetectExecutionContext_ClientCopilotAliasMatchesSession(t *testing.T) {
 			ec := DetectExecutionContext()
 			assert.Equal(t, nameCopilot, ec.Agent)
 			assert.Equal(t, nameVSCode, ec.Client)
+		})
+	}
+}
+
+// Agent (who runs jf), client (the app it runs in) and model come from separate
+// signals. None of them may stand in for another.
+func TestDetectExecutionContext_AgentClientModelAreSeparate(t *testing.T) {
+	const stockVSCode = "/Applications/Visual Studio Code.app/Contents/Resources/app/extensions/git/dist/askpass-main.js"
+	testCases := []struct {
+		name                 string
+		env                  map[string]string
+		agent, client, model string
+	}{
+		{"agent only", map[string]string{"KIRO_SESSION_ID": "s"}, "kiro", "", ""},
+		{"agent in a terminal", map[string]string{envAIAgent: "devin_3000-11-1_agent", envTermProgram: "iTerm.app"}, "devin", "iterm", ""},
+		{"agent in VS Code", map[string]string{"FACTORY_SESSION_ID": "s", envVSCodeGitAskpassMain: stockVSCode}, "factory_droid", "vscode", ""},
+		{"agent in JetBrains", map[string]string{"JUNIE_SHIM_PATH": "/x", envTerminalEmulator: "JetBrains-JediTerm"}, "junie", "jetbrains", ""},
+		{"Warp is the terminal", map[string]string{"CODEX_CI": "1", envTermProgram: "WarpTerminal"}, "codex", "warp", ""},
+		{"Warp is the agent", map[string]string{"OZ_RUN_ID": "r"}, "warp", "", ""},
+		// VS Code sets its own AI_AGENT on the Claude and Codex sessions it starts.
+		{"Claude started by VS Code", map[string]string{envAIAgent: "github_copilot_vscode_agent", "CLAUDE_CODE_CHILD_SESSION": "1"}, "claude", "vscode", ""},
+		{"Codex started by VS Code", map[string]string{envAIAgent: "github_copilot_vscode_agent", "CODEX_THREAD_ID": "t"}, "codex", "vscode", ""},
+		{"model of another vendor", map[string]string{"OPENCODE": "1", envTermProgram: "ghostty", envJFrogCLIAIModel: "gemini-3-pro"}, "opencode", "ghostty", "gemini-3-pro"},
+		{"model name as AI_AGENT is no known agent", map[string]string{envAIAgent: "gemini-3-pro"}, AgentUnknown, "", ""},
+		{"model without an agent", map[string]string{envJFrogCLIAIModel: "opus-4.7", envTermProgram: "iTerm.app"}, "", "", ""},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			resetExecutionContextForTest(t)
+			clearAgentEnvVars(t)
+			for key, value := range testCase.env {
+				t.Setenv(key, value)
+			}
+
+			ec := DetectExecutionContext()
+			assert.Equal(t, testCase.agent, ec.Agent, "agent")
+			assert.Equal(t, testCase.client, ec.Client, "client")
+			assert.Equal(t, testCase.model, ec.Model, "model")
+		})
+	}
+}
+
+func TestDetectExecutionContext_OtherCopilotNamesAreNotVSCode(t *testing.T) {
+	for _, value := range []string{"copilot-cli", "github_copilot_cloud_agent", "github_copilot_app_agent"} {
+		t.Run(value, func(t *testing.T) {
+			resetExecutionContextForTest(t)
+			clearAgentEnvVars(t)
+			t.Setenv(envAIAgent, value)
+
+			ec := DetectExecutionContext()
+			assert.Equal(t, nameCopilot, ec.Agent)
+			assert.Equal(t, "", ec.Client)
 		})
 	}
 }

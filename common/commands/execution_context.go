@@ -2,6 +2,7 @@ package commands
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -13,29 +14,53 @@ import (
 // metric cardinality bounded.
 const AgentUnknown = "unknown"
 
-// Canonical wire names reused as detector names, alias targets, and host-client
-// results. Unexported: same-package tests do not need a public API.
-// One-off table keys stay string literals.
+// Canonical wire names: every agent name and host-client result is a constant,
+// also when it is used once. Unexported: same-package tests do not need a
+// public API. Alias spellings, and env var names that only a detector entry
+// uses, stay string literals in their tables.
 const (
+	nameAider           = "aider"
 	nameAlacritty       = "alacritty"
 	nameAmazonQ         = "amazon_q"
+	nameAmp             = "amp"
 	nameAntigravity     = "antigravity"
+	nameAugment         = "augment"
 	nameClaude          = "claude"
+	nameCline           = "cline"
+	nameCodex           = "codex"
 	nameCodium          = "codium"
 	nameCopilot         = "copilot"
+	nameCrush           = "crush"
 	nameCursor          = "cursor"
+	nameDeepAgents      = "deepagents"
+	nameDevin           = "devin"
+	nameFactoryDroid    = "factory_droid"
+	nameFx              = "fx"
 	nameGemini          = "gemini"
 	nameGhostty         = "ghostty"
+	nameGitLabDuo       = "gitlab_duo"
+	nameGoose           = "goose"
 	nameGrok            = "grok"
+	nameHermes          = "hermes"
 	nameHyper           = "hyper"
+	nameIflow           = "iflow"
 	nameIterm           = "iterm"
 	nameJetBrains       = "jetbrains"
+	nameJunie           = "junie"
+	nameKilocode        = "kilocode"
+	nameKiro            = "kiro"
 	nameKitty           = "kitty"
+	nameMistralVibe     = "mistral_vibe"
+	nameOpenClaw        = "openclaw"
+	nameOpenCode        = "opencode"
+	nameOpenHands       = "openhands"
+	namePi              = "pi"
 	nameQwen            = "qwen"
 	nameRooCode         = "roo_code"
 	nameTerminal        = "terminal"
 	nameTmux            = "tmux"
 	nameTrae            = "trae"
+	nameV0              = "v0"
 	nameVisualStudio    = "visualstudio"
 	nameVSCode          = "vscode"
 	nameWarp            = "warp"
@@ -74,6 +99,10 @@ const (
 	termXtermGhostty    = "xterm-ghostty"
 
 	aliasGitHubCopilotVSCodeAgent = "github_copilot_vscode_agent"
+
+	// envWarpCloudRun is the run ID that Warp sets in its cloud runs. Warp's local
+	// agent has no run ID, so it is not detected.
+	envWarpCloudRun = "OZ_RUN_ID"
 )
 
 // ExecutionContext describes how a CLI invocation was launched.
@@ -114,14 +143,15 @@ type agentDetector struct {
 //
 // | Wire name   | Session signals                                              |
 // |-------------|--------------------------------------------------------------|
-// | grok        | GROK_AGENT=1                                                 |
+// | grok        | GROK_AGENT=1, GROK_SESSION_ID                                |
+// | factory_droid | FACTORY_SESSION_ID                                         |
 // | claude      | CLAUDE_CODE_IS_COWORK, CLAUDE_CODE_CHILD_SESSION             |
 // | gemini      | GEMINI_CLI                                                   |
 // | goose       | GOOSE_TERMINAL                                               |
 // | cursor      | CURSOR_AGENT, CURSOR_EXTENSION_HOST_ROLE=agent-exec          |
 // | copilot     | COPILOT_CLI, COPILOT_AGENT, COPILOT_AGENT_JOB_ID,            |
 // |             | COPILOT_AGENT_SESSION_ID                                     |
-// | kilocode    | KILOCODE_FEATURE=cli                                         |
+// | kilocode    | KILO=1, KILOCODE_FEATURE=cli                                 |
 // | roo_code    | ROO_ACTIVE, ROO_CLI_RUNTIME                                  |
 // | codex       | CODEX_CI, CODEX_THREAD_ID, CODEX_SANDBOX,                    |
 // |             | CODEX_SANDBOX_NETWORK_DISABLED                               |
@@ -137,14 +167,32 @@ type agentDetector struct {
 // | iflow       | IFLOW_CLI                                                    |
 // | trae        | TRAE_AI_SHELL_ID                                             |
 // | pi          | PI_CODING_AGENT                                              |
+// | kiro        | KIRO_SESSION_ID                                              |
 // | amazon_q    | AWS_EXECUTION_ENV contains AmazonQ-For-CLI                   |
+// | junie       | JUNIE_SHIM_PATH                                              |
+// | hermes      | HERMES_AGENT=true, HERMES_SESSION_ID                         |
+// | openclaw    | OPENCLAW_SHELL=exec                                          |
+// | mistral_vibe | VIBE_SESSION=1                                              |
+// | deepagents  | DEEPAGENTS_CODE=1                                            |
+// | devin       | (AI_AGENT/AGENT only)                                        |
+// | openhands   | (AI_AGENT/AGENT only)                                        |
+// | gitlab_duo  | (AI_AGENT/AGENT only)                                        |
+// | v0, fx      | (AI_AGENT/AGENT only)                                        |
+// | warp        | OZ_RUN_ID (Warp cloud runs), when no known agent is found    |
 // | unknown     | AI_AGENT/AGENT set to an unrecognized value                  |
 //
 // Client axis: host app, preferring editor-owned env — see detectClient.
 // Model axis: sanitized JFROG_CLI_AI_MODEL (skill/user supplied slug).
 var agentEnvDetectors = []agentDetector{
 	// GROK_AGENT is also a profile *path* for humans — exact "1" only.
-	{nameGrok, nil, map[string]string{"GROK_AGENT": "1"}, nil},
+	// GROK_SESSION_ID is set on tool commands and MCP servers since 1.0.4.
+	{nameGrok, []string{"GROK_SESSION_ID"}, map[string]string{"GROK_AGENT": "1"}, nil},
+	// Factory Droid sets FACTORY_SESSION_ID on the commands it runs and passes
+	// its own environment on, so it goes before Claude: Droid started from a
+	// Claude Code session still carries CLAUDE_CODE_CHILD_SESSION. The reverse
+	// (Claude Code started from a Droid command) also counts as Droid, because
+	// the environment looks the same.
+	{nameFactoryDroid, []string{"FACTORY_SESSION_ID"}, nil, nil},
 	// Cowork before generic Claude: same wire name, no extra pie slice.
 	{nameClaude, []string{"CLAUDE_CODE_IS_COWORK"}, nil, nil},
 	// CLAUDE_CODE_CHILD_SESSION is set only on tool/hook/status-line spawns
@@ -152,7 +200,7 @@ var agentEnvDetectors = []agentDetector{
 	// omitted: IDE extensions also set them in integrated terminals (humans).
 	{nameClaude, []string{"CLAUDE_CODE_CHILD_SESSION"}, nil, nil},
 	{nameGemini, []string{"GEMINI_CLI"}, nil, nil},
-	{"goose", []string{"GOOSE_TERMINAL"}, nil, nil},
+	{nameGoose, []string{"GOOSE_TERMINAL"}, nil, nil},
 	// CURSOR_AGENT is Cursor's documented agent-session marker (live-verified).
 	// CURSOR_EXTENSION_HOST_ROLE=agent-exec is the agent-exec extension host.
 	// CURSOR_TRACE_ID / CURSOR_CLI are omitted: set for Cursor integrated
@@ -162,37 +210,54 @@ var agentEnvDetectors = []agentDetector{
 	// COPILOT_MODEL / COPILOT_ALLOW_ALL are user config flags (GitHub docs),
 	// not exclusive session markers — a human shell can export them.
 	{nameCopilot, []string{"COPILOT_CLI", envCopilotAgent, "COPILOT_AGENT_JOB_ID", "COPILOT_AGENT_SESSION_ID"}, nil, nil},
-	// KILOCODE_FEATURE=cli is the CLI session; KILO_PID and bare/other FEATURE
+	// Kilo's engine sets KILO=1 on itself, for the CLI and for the "kilo serve"
+	// process behind the editor extensions. It is a fork of OpenCode and sets
+	// OPENCODE=1 too, so it goes before opencode. KILO_PID and other FEATURE
 	// values fire in the VS Code extension (humans). IPC socket + password are not.
-	{"kilocode", nil, map[string]string{"KILOCODE_FEATURE": "cli"}, nil},
+	{nameKilocode, nil, map[string]string{"KILO": "1", "KILOCODE_FEATURE": "cli"}, nil},
 	// ROO_ACTIVE / ROO_CLI_RUNTIME are session markers; IPC socket path is enablement.
 	{nameRooCode, []string{"ROO_ACTIVE", "ROO_CLI_RUNTIME"}, nil, nil},
-	{"codex", []string{"CODEX_CI", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"}, nil, nil},
+	{nameCodex, []string{"CODEX_CI", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"}, nil, nil},
 	// Cascade terminal marker; CODEIUM_EDITOR_APP_ROOT is IDE install (false positive).
 	{nameWindsurf, []string{"WINDSURF_CASCADE_TERMINAL"}, nil, nil},
 	// aider has no reliable session env (AIDER_API_KEY is config); AI_AGENT only.
-	{"aider", []string{}, nil, nil},
-	{"cline", []string{"CLINE_ACTIVE"}, nil, nil},
+	{nameAider, []string{}, nil, nil},
+	{nameCline, []string{"CLINE_ACTIVE"}, nil, nil},
 	// OPENCODE is the process session marker; OPENCODE_SESSION_ID is injected
 	// into tool/shell child envs. OPENCODE_CLIENT is config (which client UI),
 	// not a session marker — a human shell can export it.
-	{"opencode", []string{"OPENCODE", "OPENCODE_SESSION_ID"}, nil, nil},
-	{"amp", []string{"AMP_CURRENT_THREAD_ID"}, nil, nil},
-	{"augment", []string{"AUGMENT_AGENT"}, nil, nil},
+	{nameOpenCode, []string{"OPENCODE", "OPENCODE_SESSION_ID"}, nil, nil},
+	{nameAmp, []string{"AMP_CURRENT_THREAD_ID"}, nil, nil},
+	{nameAugment, []string{"AUGMENT_AGENT"}, nil, nil},
 	{nameQwen, []string{"QWEN_CODE"}, nil, nil},
 	{nameAntigravity, []string{"ANTIGRAVITY_AGENT"}, nil, nil},
-	{"crush", []string{"CRUSH"}, nil, nil},
-	{"iflow", []string{"IFLOW_CLI"}, nil, nil},
+	{nameCrush, []string{"CRUSH"}, nil, nil},
+	{nameIflow, []string{"IFLOW_CLI"}, nil, nil},
 	{nameTrae, []string{"TRAE_AI_SHELL_ID"}, nil, nil},
-	{"pi", []string{"PI_CODING_AGENT"}, nil, nil},
+	{namePi, []string{"PI_CODING_AGENT"}, nil, nil},
+	// Kiro sets KIRO_SESSION_ID on the shell commands of its agent. TERM_PROGRAM=kiro
+	// is omitted: the Kiro IDE also sets it in integrated terminals (humans).
+	{nameKiro, []string{"KIRO_SESSION_ID"}, nil, nil},
 	// Amazon Q Developer CLI sets AWS_EXECUTION_ENV to a value containing
 	// AmazonQ-For-CLI (AWS CLI execution-environment convention).
 	{nameAmazonQ, nil, nil, map[string]string{"AWS_EXECUTION_ENV": "AmazonQ-For-CLI"}},
+	// JUNIE_SHIM_PATH is exported by Junie's launcher. JUNIE_DATA is omitted: it
+	// is also an input a human can set to move Junie's data folder.
+	{nameJunie, []string{"JUNIE_SHIM_PATH"}, nil, nil},
+	{nameHermes, []string{"HERMES_SESSION_ID"}, map[string]string{"HERMES_AGENT": "true"}, nil},
+	// Exact "exec" only: OpenClaw uses other values for commands a human types in
+	// its terminal UI (tui-local) and for its own bridge process (acp-client).
+	{nameOpenClaw, nil, map[string]string{"OPENCLAW_SHELL": "exec"}, nil},
+	{nameMistralVibe, nil, map[string]string{"VIBE_SESSION": "1"}, nil},
+	{nameDeepAgents, nil, map[string]string{"DEEPAGENTS_CODE": "1"}, nil},
+	// warp is not here: see envWarpCloudRun in detectAgent.
 }
 
-// agentNameAliases maps hyphenated ecosystem spellings (e.g. @vercel/detect-agent)
-// to our wire names. Identity entries for table names are not needed — see
-// agentCanonical.
+// agentNameAliases maps ecosystem spellings (e.g. @vercel/detect-agent) to our
+// wire names. Keys use hyphens; underscore spellings match too, see
+// agentNameKey. Identity entries for table names are not needed, see
+// agentCanonical. An agent that is known only by its AI_AGENT value (devin,
+// openhands, gitlab_duo, v0, fx) needs an entry here, and so does warp.
 var agentNameAliases = map[string]string{
 	"claude-code":                 nameClaude,
 	"gemini-cli":                  nameGemini,
@@ -204,8 +269,28 @@ var agentNameAliases = map[string]string{
 	"amazon-q":                    nameAmazonQ,
 	"qwen-code":                   nameQwen,
 	aliasGitHubCopilotVSCodeAgent: nameCopilot,
+	"github-copilot-cloud-agent":  nameCopilot,
+	"github-copilot-app-agent":    nameCopilot,
 	"grok-cli":                    nameGrok,
 	"grok-build":                  nameGrok,
+	"droid":                       nameFactoryDroid,
+	"factory-droid":               nameFactoryDroid,
+	"cowork":                      nameClaude,
+	"codex-cli":                   nameCodex,
+	"open-code":                   nameOpenCode,
+	"augment-cli":                 nameAugment,
+	"auggie":                      nameAugment,
+	"kilo":                        nameKilocode,
+	"kilo-code":                   nameKilocode,
+	"kiro-cli":                    nameKiro,
+	"hermes-agent":                nameHermes,
+	nameDevin:                     nameDevin,
+	nameOpenHands:                 nameOpenHands,
+	// GitLab Duo names its language server: "gitlab-lsp_<version>__<editor>".
+	"gitlab-lsp": nameGitLabDuo,
+	nameV0:       nameV0,
+	nameFx:       nameFx,
+	nameWarp:     nameWarp,
 }
 
 // agentCanonical is the AI_AGENT/AGENT lookup: every detector name, every alias,
@@ -215,13 +300,19 @@ var agentCanonical = buildAgentCanonical()
 func buildAgentCanonical() map[string]string {
 	m := make(map[string]string, len(agentEnvDetectors)+2*len(agentNameAliases))
 	for _, d := range agentEnvDetectors {
-		m[d.name] = d.name
+		m[agentNameKey(d.name)] = d.name
 	}
 	for alias, canonical := range agentNameAliases {
-		m[alias] = canonical
-		m[canonical] = canonical
+		m[agentNameKey(alias)] = canonical
+		m[agentNameKey(canonical)] = canonical
 	}
 	return m
+}
+
+// agentNameKey makes hyphen and underscore spellings of a name equal
+// (claude-code, claude_code).
+func agentNameKey(name string) string {
+	return strings.ReplaceAll(name, "_", "-")
 }
 
 // DetectExecutionContext captures signals about who executed the CLI.
@@ -494,17 +585,25 @@ func detectAgent() string {
 	// the value names the agent. Honor it when recognized; any other non-empty value
 	// collapses to "unknown" so a raw value never reaches metrics and cardinality
 	// stays bounded.
-	if name := canonicalAgentName(os.Getenv(envAIAgent)); name != "" {
-		return name
+	name := canonicalAgentName(os.Getenv(envAIAgent))
+	if name == "" {
+		name = canonicalAgentName(os.Getenv(envAgent))
 	}
-	return canonicalAgentName(os.Getenv(envAgent))
+	// Last: a Warp cloud run can host another agent (Claude Code, Codex, Devin),
+	// and a known name of that agent is the better answer.
+	if (name == "" || name == AgentUnknown) && os.Getenv(envWarpCloudRun) != "" {
+		return nameWarp
+	}
+	return name
 }
 
 // foldAgentName lowercases and trims a generic AI_AGENT/AGENT value and
-// strips a version suffix (e.g. "goose@1.2.3"). Empty input stays empty.
+// strips a version suffix (e.g. "goose@1.2.3"). Empty input stays empty, and so
+// does an explicit "no agent" value (0, false, no, off).
 func foldAgentName(raw string) string {
 	name := strings.ToLower(strings.TrimSpace(raw))
-	if name == "" {
+	switch name {
+	case "", "0", "false", "no", "off":
 		return ""
 	}
 	if i := strings.IndexByte(name, '@'); i >= 0 {
@@ -518,8 +617,9 @@ func foldAgentName(raw string) string {
 // canonicalAgentName here: that also maps copilot / copilot-cli, which are
 // the CLI and must not force client=vscode.
 func isCopilotVSCodePluginAlias() bool {
-	return foldAgentName(os.Getenv(envAIAgent)) == aliasGitHubCopilotVSCodeAgent ||
-		foldAgentName(os.Getenv(envAgent)) == aliasGitHubCopilotVSCodeAgent
+	alias := agentNameKey(aliasGitHubCopilotVSCodeAgent)
+	return knownAgentKey(foldAgentName(os.Getenv(envAIAgent))) == alias ||
+		knownAgentKey(foldAgentName(os.Getenv(envAgent))) == alias
 }
 
 // canonicalAgentName maps a generic AI_AGENT/AGENT value to a wire name.
@@ -529,11 +629,30 @@ func canonicalAgentName(raw string) string {
 	if name == "" {
 		return ""
 	}
-	if mapped, ok := agentCanonical[name]; ok {
-		return mapped
+	if key := knownAgentKey(name); key != "" {
+		return agentCanonical[key]
 	}
 	return AgentUnknown
 }
+
+// knownAgentKey returns the agentCanonical key of a folded value, or "" when the
+// name is not listed.
+//
+// Agents add a version and surface after the name: "devin_3000-11-1_agent",
+// "gitlab-lsp_8.95.0__visual-studio-code". So "_<digit>..." is dropped. Nothing
+// else is: "pi_worker_agent", "pi_worker_1" and "pi-hole" are not "pi".
+func knownAgentKey(name string) string {
+	if loc := agentVersionSuffix.FindStringIndex(name); loc != nil {
+		name = name[:loc[0]]
+	}
+	if key := agentNameKey(name); agentCanonical[key] != "" {
+		return key
+	}
+	return ""
+}
+
+// agentVersionSuffix finds where the version starts in an AI_AGENT value.
+var agentVersionSuffix = regexp.MustCompile(`_[0-9]`)
 
 // detectAgentTraceID returns a trace ID propagated by the parent agent, if any.
 // Gated on agent identity to prevent stale values leaked from an outer shell
